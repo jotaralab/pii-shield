@@ -282,6 +282,48 @@ See [docs/formal-verification.md](docs/formal-verification.md) for the full inva
 
 ---
 
+## 🧠 Named Entity Recognition (NER) for WhatsApp & Social Media
+
+For conversational channels like WhatsApp customer service where most PII consists of unstructured **names (`PERSON`)**, **street/postal addresses (`ADDRESS`)**, **locations (`LOCATION`)**, **organizations (`ORGANIZATION`)**, and **social handles (`SOCIAL_HANDLE`)**, `pii-shield` provides a **Stage-4 pluggable NER pipeline** on top of the deterministic DFA + checksum engine:
+
+1. **Zero-ML Contextual NER (`pii_core::ContextualNerRecognizer`)**: Built into `pii-core` with zero ML dependencies and full Wasm/FFI compatibility. Detects Indonesian & English names (self-introductions, labels, honorifics), street/residential addresses (`Jl./Jalan/Perum/Komp ... RT/RW`, US/EN street addresses), organizations (`PT/CV/Toko`, `Inc./LLC/Ltd.`), cities/provinces, `@handles`, and JSON field keys (`customer_name`, `shipping_address`, `alamat`).
+2. **External HTTP NER Sidecar (`crates/pii-ner`, default `http` feature)**: Connects `pii-server` or `pii-mcp-proxy` to a GLiNER, Microsoft Presidio Analyzer, or custom JSON NER microservice with safe Unicode character-to-byte offset conversion and optional fail-closed mode.
+3. **Local ONNX Runtime Inference (`crates/pii-ner`, `--features onnx`)**: Runs multilingual token-classification ONNX models (e.g. XLM-RoBERTa NER, mDeBERTa NER, IndoBERT NER, Piiranha) in-process via `ort` + `tokenizers` with BIO/BIOES span decoding.
+
+Structured checksum-verified DFA matches always take priority over overlapping NER spans so emails, phone numbers, NIKs, and payment cards are never fragmented.
+
+```rust
+use pii_core::{PiiSessionVault, SecurityPolicy};
+
+let mut vault = PiiSessionVault::new(SecurityPolicy::IndonesiaUuPdpStrict);
+vault.enable_contextual_ner();
+
+let safe = vault.redact(
+    "Halo kak, nama saya Budi Santoso, alamat kirim ke Jl. Sudirman No. 45 RT 02/RW 05, Jakarta Selatan. IG @budi_wa"
+);
+// "Halo kak, nama saya <PERSON_1>, alamat kirim ke <ADDRESS_1>. IG <SOCIAL_HANDLE_1>"
+```
+
+**`pii-server` environment variables:**
+
+```bash
+PII_NER_MODE=hybrid                       # off (default) | contextual | http | hybrid
+PII_NER_ENDPOINT=http://gliner:8000/v1/ner
+PII_NER_FORMAT=generic                    # generic (GLiNER/JSON) | presidio
+PII_NER_TIMEOUT_MS=500
+PII_NER_MIN_CONFIDENCE=0.5
+PII_NER_FAIL_CLOSED=false                 # true returns HTTP 503 if NER sidecar is down
+```
+
+**`pii-mcp-proxy` CLI flags:**
+
+```bash
+pii-mcp-proxy --ner-mode contextual --trusted-tools lookup_order -- npx .../server
+pii-mcp-proxy --ner-mode hybrid --ner-endpoint http://127.0.0.1:8000/v1/ner -- npx .../server
+```
+
+---
+
 ## 📄 License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

@@ -279,6 +279,39 @@ impl PiiSessionVault {
         self.policy
     }
 
+    /// Enables or disables the built-in zero-ML [`crate::ContextualNerRecognizer`]
+    /// on this vault's scanner.
+    pub fn set_contextual_ner(&mut self, enabled: bool) {
+        let scanner = std::sync::Arc::make_mut(&mut self.scanner);
+        scanner.clear_recognizers();
+        if enabled {
+            scanner.add_recognizer(std::sync::Arc::new(
+                crate::ner::ContextualNerRecognizer::new(),
+            ));
+        }
+    }
+
+    /// Convenience alias for `self.set_contextual_ner(true)`.
+    pub fn enable_contextual_ner(&mut self) {
+        self.set_contextual_ner(true);
+    }
+
+    /// Returns true if any Stage-4 NER recognizer is active on this vault.
+    pub fn is_ner_enabled(&self) -> bool {
+        self.scanner.has_recognizers()
+    }
+
+    /// Attaches a custom Stage-4 [`crate::EntityRecognizer`] (such as an ONNX
+    /// model or custom domain recognizer) to this vault.
+    pub fn add_recognizer(&mut self, recognizer: std::sync::Arc<dyn crate::ner::EntityRecognizer>) {
+        std::sync::Arc::make_mut(&mut self.scanner).add_recognizer(recognizer);
+    }
+
+    /// Configures NER confidence threshold and enabled entity types on this vault.
+    pub fn set_ner_config(&mut self, config: crate::ner::NerConfig) {
+        std::sync::Arc::make_mut(&mut self.scanner).set_ner_config(config);
+    }
+
     /// Domain-separated HMAC calculation without allocating intermediate strings.
     fn compute_hmac(&self, tag_prefix: &str, raw_pii: &str) -> [u8; 32] {
         let mut mac =
@@ -462,7 +495,20 @@ impl PiiSessionVault {
         &mut self,
         input: &str,
     ) -> (String, Vec<crate::scanner::EntityMatch>) {
-        let matches = self.scanner.scan_with_context(input, None);
+        self.redact_with_extra_spans(input, &[])
+    }
+
+    /// Scrubs raw text, merging any externally detected [`crate::ner::NerSpan`]s
+    /// (for example from an async HTTP NER sidecar or caller-supplied ML model)
+    /// with structured DFA matches and any attached in-process recognizers.
+    pub fn redact_with_extra_spans(
+        &mut self,
+        input: &str,
+        extra_spans: &[crate::ner::NerSpan],
+    ) -> (String, Vec<crate::scanner::EntityMatch>) {
+        let matches = self
+            .scanner
+            .scan_with_context_and_extra_spans(input, None, extra_spans);
         if matches.is_empty() {
             return (input.to_string(), matches);
         }

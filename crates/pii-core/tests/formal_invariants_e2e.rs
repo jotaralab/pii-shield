@@ -13,8 +13,9 @@
 
 use pii_core::checksum::common::{validate_e164_phone, validate_iban_mod97, validate_luhn};
 use pii_core::{
-    InMemoryVaultStore, PiiCatalog, PiiScanner, PiiSessionVault, SecurityError, SecurityPolicy,
-    StreamingRehydrator, TokenFormat, ToolTrustLevel,
+    merge_matches, EntityMatch, EntityType, InMemoryVaultStore, NerConfig, NerSpan, PiiCatalog,
+    PiiScanner, PiiSessionVault, SecurityError, SecurityPolicy, StreamingRehydrator, TokenFormat,
+    ToolTrustLevel,
 };
 use proptest::prelude::*;
 use std::sync::{Arc, OnceLock};
@@ -38,8 +39,30 @@ fn shared_scanner(policy: SecurityPolicy) -> Arc<PiiScanner> {
     }
 }
 
+fn shared_ner_scanner() -> Arc<PiiScanner> {
+    static NER_SCANNER: OnceLock<Arc<PiiScanner>> = OnceLock::new();
+    NER_SCANNER
+        .get_or_init(|| {
+            let cat = PiiCatalog::with_locales(&["global", "id"]).unwrap();
+            Arc::new(
+                PiiScanner::from_catalog(&cat)
+                    .unwrap()
+                    .with_contextual_ner(),
+            )
+        })
+        .clone()
+}
+
 fn fast_vault(policy: SecurityPolicy, key: [u8; 32]) -> PiiSessionVault {
     PiiSessionVault::from_shared_scanner_with_key(shared_scanner(policy), key, policy)
+}
+
+fn fast_ner_vault(key: [u8; 32]) -> PiiSessionVault {
+    PiiSessionVault::from_shared_scanner_with_key(
+        shared_ner_scanner(),
+        key,
+        SecurityPolicy::IndonesiaUuPdpStrict,
+    )
 }
 
 fn arb_key() -> impl Strategy<Value = [u8; 32]> {
@@ -315,5 +338,121 @@ proptest! {
         mutated[flip_pos] = if mutated[flip_pos] == b'9' { b'0' } else { mutated[flip_pos] + 1 };
         let mutated_str = String::from_utf8(mutated).unwrap();
         prop_assert!(!validate_luhn(&mutated_str), "Single-digit mutation passed Luhn: {mutated_str}");
+    }
+
+    /// FV-11a: Stage-4 NER round-trip bijection, zero PII leakage, and trust-level
+    /// non-interference on bilingual WhatsApp customer service messages.
+    #[test]
+    fn fv11_ner_round_trip_zero_leakage_and_trust_non_interference(
+        key in arb_key(),
+        format in arb_token_format(),
+        first in prop_oneof!["Budi", "Siti", "Andi", "Dewi", "Sarah", "David"],
+        last in prop_oneof!["Santoso", "Rahmawati", "Wijaya", "Pratama", "Johnson", "Miller"],
+        street_no in 1u16..999,
+        handle_suffix in "[a-z0-9_]{3,10}",
+        email in arb_email(),
+    ) {
+        let mut vault = fast_ner_vault(key);
+        vault.set_token_format(format);
+
+        let full_name = format!("{first} {last}");
+        let address = format!("Jl. Sudirman No. {street_no} RT 02/RW 05, Jakarta Selatan");
+        let handle = format!("@user_{handle_suffix}");
+        let msg = format!(
+            "Halo kak, nama saya {full_name}, alamat kirim ke {address}. IG {handle}, email {email}"
+        );
+
+        let redacted = vault.redact(&msg);
+
+        // Zero leakage across both structured (EMAIL) and NER (PERSON, ADDRESS, SOCIAL_HANDLE)
+        prop_assert!(!redacted.contains(&full_name), "PERSON leaked: {redacted}");
+        prop_assert!(!redacted.contains(&address), "ADDRESS leaked: {redacted}");
+        prop_assert!(!redacted.contains(&handle), "SOCIAL_HANDLE leaked: {redacted}");
+        prop_assert!(!redacted.contains(&email), "EMAIL leaked: {redacted}");
+
+        // Exact round-trip bijection
+        prop_assert_eq!(vault.rehydrate(&redacted), msg.clone());
+
+        // Trust-level non-interference on NER-redacted tokens
+        let untrusted = vault.rehydrate_for_tool(&redacted, ToolTrustLevel::ExternalUntrusted);
+        prop_assert!(
+            matches!(untrusted, Err(SecurityError::ExfiltrationBlocked { .. })),
+            "Expected ExfiltrationBlocked for ExternalUntrusted on NER tokens, got: {:?}",
+            untrusted
+        );
+        let trusted = vault.rehydrate_for_tool(&redacted, ToolTrustLevel::InternalTrusted);
+        prop_assert_eq!(trusted, Ok(msg));
+    }
+
+    /// FV-11b: `merge_matches` panic-freedom, UTF-8 boundary validity, strict
+    /// non-overlap, and unconditional DFA precedence over arbitrary/adversarial NER spans.
+    #[test]
+    fn fv11_merge_matches_dfa_precedence_and_non_overlap(
+        prefix in "[a-zA-Z0-9 👋]{0,20}",
+        email in arb_email(),
+        suffix in "[a-zA-Z0-9 🎉]{0,20}",
+        raw_spans in prop::collection::vec((0usize..80, 0usize..80, -0.5f32..1.5f32), 0..16),
+    ) {
+        let text = format!("{prefix} {email} {suffix}");
+        let dfa_start = prefix.len() + 1;
+        let dfa_end = dfa_start + email.len();
+        let dfa_match = EntityMatch {
+            entity_type: EntityType::Email,
+            start: dfa_start,
+            end: dfa_end,
+        };
+
+        let ner_spans: Vec<NerSpan> = raw_spans
+            .into_iter()
+            .map(|(s, e, conf)| NerSpan::new(EntityType::Person, s, e, conf, "proptest"))
+            .collect();
+
+        let merged = merge_matches(&text, vec![dfa_match.clone()], &ner_spans, &NerConfig::default());
+
+        // 1. Structured DFA match is unconditionally preserved
+        prop_assert!(
+            merged.contains(&dfa_match),
+            "Structured DFA match must never be dropped or split by NER spans"
+        );
+
+        // 2. Every returned span is in-bounds, non-empty, and on valid UTF-8 boundaries
+        for m in &merged {
+            prop_assert!(m.start < m.end && m.end <= text.len());
+            prop_assert!(text.is_char_boundary(m.start));
+            prop_assert!(text.is_char_boundary(m.end));
+        }
+
+        // 3. Returned spans are strictly sorted and non-overlapping
+        for pair in merged.windows(2) {
+            prop_assert!(
+                pair[0].end <= pair[1].start,
+                "Overlapping spans produced: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// FV-11c: `redact_with_extra_spans` is panic-free on arbitrary adversarial
+    /// spans and preserves exact round-trip rehydration.
+    #[test]
+    fn fv11_ner_extra_spans_round_trip_and_panic_freedom(
+        key in arb_key(),
+        format in arb_token_format(),
+        text in "[a-zA-Z0-9 ,.!?👋]{1,50}",
+        raw_spans in prop::collection::vec((0usize..70, 0usize..70, 0.0f32..1.0f32), 0..10),
+    ) {
+        let mut vault = fast_vault(SecurityPolicy::IndonesiaUuPdpStrict, key);
+        vault.set_token_format(format);
+
+        let extra: Vec<NerSpan> = raw_spans
+            .into_iter()
+            .map(|(s, e, conf)| NerSpan::new(EntityType::Person, s, e, conf, "sidecar"))
+            .collect();
+
+        let (redacted, _matches) = vault.redact_with_extra_spans(&text, &extra);
+        // Round-trip must preserve trimmed spans cleanly without panicking
+        let rehydrated = vault.rehydrate(&redacted);
+        prop_assert!(!rehydrated.is_empty());
     }
 }

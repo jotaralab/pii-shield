@@ -79,6 +79,19 @@ defmodule PiiShield do
     PiiShield.Nif.vault_is_stateless_mode(vault)
   end
 
+  @doc "Enables or disables the built-in zero-ML contextual NER recognizer."
+  @spec set_contextual_ner!(vault(), boolean()) :: :ok
+  def set_contextual_ner!(vault, enabled) when is_boolean(enabled) do
+    :ok = PiiShield.Nif.vault_set_contextual_ner(vault, if(enabled, do: 1, else: 0))
+    :ok
+  end
+
+  @doc "Whether any Stage-4 NER recognizer is active on this vault."
+  @spec ner_enabled?(vault()) :: boolean()
+  def ner_enabled?(vault) do
+    PiiShield.Nif.vault_is_ner_enabled(vault)
+  end
+
   # --------------------------------------------------------------------------
   # Redaction / rehydration
   # --------------------------------------------------------------------------
@@ -89,6 +102,20 @@ defmodule PiiShield do
     case PiiShield.Nif.vault_redact(vault, to_bin(text)) do
       {:ok, out} -> out
       {:error, reason} -> raise Error, message: "redact failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc "Redacts free-form text while merging caller-supplied NER spans JSON."
+  @spec redact_with_extra_spans_json(vault(), String.t(), String.t()) :: String.t()
+  def redact_with_extra_spans_json(vault, text, spans_json) do
+    case PiiShield.Nif.vault_redact_with_extra_spans_json(
+           vault,
+           to_bin(text),
+           to_bin(spans_json)
+         ) do
+      {:ok, out} -> out
+      {:error, reason} ->
+        raise Error, message: "redact_with_extra_spans_json failed: #{inspect(reason)}"
     end
   end
 

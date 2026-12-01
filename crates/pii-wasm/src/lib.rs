@@ -143,9 +143,33 @@ impl WasmPiiSession {
             .map_err(|e| JsError::new(&e.to_string()))
     }
 
+    #[wasm_bindgen(js_name = setContextualNer)]
+    pub fn set_contextual_ner(&mut self, enabled: bool) {
+        self.inner.set_contextual_ner(enabled);
+    }
+
+    #[wasm_bindgen(js_name = isNerEnabled)]
+    pub fn is_ner_enabled(&self) -> bool {
+        self.inner.is_ner_enabled()
+    }
+
     #[wasm_bindgen]
     pub fn redact(&mut self, text: &str) -> String {
         self.inner.redact(text)
+    }
+
+    /// Redacts `text` while merging caller-supplied NER spans serialized as JSON
+    /// (`[{"entity_type": "PERSON", "start": 0, "end": 12, "confidence": 0.95, "source": "js-ner"}]`).
+    #[wasm_bindgen(js_name = redactWithExtraSpans)]
+    pub fn redact_with_extra_spans(
+        &mut self,
+        text: &str,
+        spans_json: &str,
+    ) -> Result<String, JsError> {
+        let spans: Vec<pii_core::NerSpan> = serde_json::from_str(spans_json)
+            .map_err(|e| JsError::new(&format!("Invalid NER spans JSON: {}", e)))?;
+        let (redacted, _) = self.inner.redact_with_extra_spans(text, &spans);
+        Ok(redacted)
     }
 
     #[wasm_bindgen(js_name = redactJson)]

@@ -653,6 +653,25 @@ pub struct ProxyConfig {
     pub store_key_prefix: String,
     /// Distributed store connect/read/write timeout.
     pub store_timeout: Duration,
+    /// Optional Stage-4 NER mode (off, contextual, http, hybrid).
+    pub ner_mode: ProxyNerMode,
+    /// External HTTP NER sidecar URL (required when ner_mode is http or hybrid).
+    pub ner_endpoint: Option<String>,
+    /// External HTTP NER sidecar format (generic or presidio).
+    pub ner_format: pii_ner::HttpNerFormat,
+    /// External HTTP NER sidecar timeout.
+    pub ner_timeout: Duration,
+    /// Minimum NER confidence threshold (0.0..=1.0).
+    pub ner_min_confidence: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyNerMode {
+    #[default]
+    Off,
+    Contextual,
+    Http,
+    Hybrid,
 }
 
 #[derive(Debug)]
@@ -698,12 +717,17 @@ pub fn parse_cli_and_env(
     let mut max_line_bytes: Option<usize> = None;
     let mut store_key_prefix: Option<String> = None;
     let mut store_timeout_ms: Option<u64> = None;
+    let mut ner_mode: Option<ProxyNerMode> = None;
+    let mut ner_endpoint: Option<String> = None;
+    let mut ner_format: Option<pii_ner::HttpNerFormat> = None;
+    let mut ner_timeout_ms: Option<u64> = None;
+    let mut ner_min_confidence: Option<f32> = None;
     let mut child_cmd_start: Option<usize> = None;
 
     /// Flags that consume a value. A value starting with `-` is only treated
     /// as a missing flag value when it matches one of these known flags (or
     /// the `--` separator); otherwise a legit `-`-prefixed value is accepted.
-    const KNOWN_VALUE_FLAGS: [&str; 11] = [
+    const KNOWN_VALUE_FLAGS: [&str; 16] = [
         "--trusted-tools",
         "--locales",
         "--rules-file",
@@ -715,6 +739,11 @@ pub fn parse_cli_and_env(
         "--max-line-bytes",
         "--store-key-prefix",
         "--store-timeout",
+        "--ner-mode",
+        "--ner-endpoint",
+        "--ner-format",
+        "--ner-timeout",
+        "--ner-min-confidence",
     ];
 
     fn next_value(args: &[String], i: usize) -> Result<&str, String> {
@@ -854,6 +883,49 @@ pub fn parse_cli_and_env(
                     return Err("--store-timeout must be greater than zero".to_string());
                 }
                 store_timeout_ms = Some(ms);
+                i += 1;
+            }
+            "--ner-mode" => {
+                let raw = next_value(args, i)?;
+                ner_mode = Some(parse_ner_mode(raw.trim())?);
+                i += 1;
+            }
+            "--ner-endpoint" => {
+                let raw = next_value(args, i)?;
+                if raw.trim().is_empty() {
+                    return Err("--ner-endpoint must not be empty".to_string());
+                }
+                ner_endpoint = Some(raw.trim().to_string());
+                i += 1;
+            }
+            "--ner-format" => {
+                let raw = next_value(args, i)?;
+                ner_format = Some(parse_ner_format(raw.trim())?);
+                i += 1;
+            }
+            "--ner-timeout" => {
+                let raw = next_value(args, i)?;
+                let ms: u64 = raw.trim().parse().map_err(|_| {
+                    format!("Invalid --ner-timeout '{}': expected milliseconds", raw)
+                })?;
+                if ms == 0 || ms > 30_000 {
+                    return Err("--ner-timeout must be between 1 and 30000 ms".to_string());
+                }
+                ner_timeout_ms = Some(ms);
+                i += 1;
+            }
+            "--ner-min-confidence" => {
+                let raw = next_value(args, i)?;
+                let conf: f32 = raw.trim().parse().map_err(|_| {
+                    format!(
+                        "Invalid --ner-min-confidence '{}': expected float 0.0..=1.0",
+                        raw
+                    )
+                })?;
+                if !(0.0..=1.0).contains(&conf) {
+                    return Err("--ner-min-confidence must be between 0.0 and 1.0".to_string());
+                }
+                ner_min_confidence = Some(conf);
                 i += 1;
             }
             "--help" | "-h" => return Ok(ProxyAction::Help),
@@ -1113,6 +1185,68 @@ pub fn parse_cli_and_env(
         }
     }
 
+    let ner_mode = match ner_mode {
+        Some(m) => m,
+        None => match env_vars.get("PII_SHIELD_NER_MODE").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => parse_ner_mode(s)?,
+            _ => ProxyNerMode::Off,
+        },
+    };
+    let ner_endpoint = ner_endpoint.or_else(|| {
+        env_vars
+            .get("PII_SHIELD_NER_ENDPOINT")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    if matches!(ner_mode, ProxyNerMode::Http | ProxyNerMode::Hybrid) && ner_endpoint.is_none() {
+        return Err(
+            "--ner-mode http|hybrid requires --ner-endpoint (or PII_SHIELD_NER_ENDPOINT)"
+                .to_string(),
+        );
+    }
+    let ner_format = match ner_format {
+        Some(f) => f,
+        None => match env_vars.get("PII_SHIELD_NER_FORMAT").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => parse_ner_format(s)?,
+            _ => pii_ner::HttpNerFormat::Generic,
+        },
+    };
+    let ner_timeout = Duration::from_millis(match ner_timeout_ms {
+        Some(ms) => ms,
+        None => match env_vars.get("PII_SHIELD_NER_TIMEOUT").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => s
+                .parse::<u64>()
+                .ok()
+                .filter(|&ms| ms > 0 && ms <= 30_000)
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid PII_SHIELD_NER_TIMEOUT '{}': expected 1..=30000 ms",
+                        s
+                    )
+                })?,
+            _ => 500,
+        },
+    });
+    let ner_min_confidence = match ner_min_confidence {
+        Some(c) => c,
+        None => match env_vars
+            .get("PII_SHIELD_NER_MIN_CONFIDENCE")
+            .map(|s| s.trim())
+        {
+            Some(s) if !s.is_empty() => s
+                .parse::<f32>()
+                .ok()
+                .filter(|&c| (0.0..=1.0).contains(&c))
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid PII_SHIELD_NER_MIN_CONFIDENCE '{}': expected 0.0..=1.0",
+                        s
+                    )
+                })?,
+            _ => 0.5,
+        },
+    };
+
     let child_cmd = child_cmd_start.map(|idx| (args[idx].clone(), args[idx + 1..].to_vec()));
 
     Ok(ProxyAction::Run(ProxyConfig {
@@ -1130,7 +1264,36 @@ pub fn parse_cli_and_env(
         max_line_bytes,
         store_key_prefix,
         store_timeout,
+        ner_mode,
+        ner_endpoint,
+        ner_format,
+        ner_timeout,
+        ner_min_confidence,
     }))
+}
+
+fn parse_ner_mode(s: &str) -> Result<ProxyNerMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" => Ok(ProxyNerMode::Off),
+        "contextual" | "heuristic" => Ok(ProxyNerMode::Contextual),
+        "http" | "sidecar" => Ok(ProxyNerMode::Http),
+        "hybrid" => Ok(ProxyNerMode::Hybrid),
+        other => Err(format!(
+            "Invalid --ner-mode '{}': expected off, contextual, http, or hybrid",
+            other
+        )),
+    }
+}
+
+fn parse_ner_format(s: &str) -> Result<pii_ner::HttpNerFormat, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "generic" | "gliner" => Ok(pii_ner::HttpNerFormat::Generic),
+        "presidio" => Ok(pii_ner::HttpNerFormat::Presidio),
+        other => Err(format!(
+            "Invalid --ner-format '{}': expected generic or presidio",
+            other
+        )),
+    }
 }
 
 /// Builds a fail-closed vault from the parsed proxy configuration.
@@ -1165,6 +1328,29 @@ pub fn build_vault(config: &ProxyConfig) -> Result<PiiSessionVault, String> {
     if config.token_format == ProxyTokenFormat::StatelessSealed {
         vault.set_aad_scope(config.session_id.clone());
     }
+    vault.set_ner_config(pii_core::NerConfig {
+        min_confidence: config.ner_min_confidence,
+        ..pii_core::NerConfig::default()
+    });
+    if matches!(
+        config.ner_mode,
+        ProxyNerMode::Contextual | ProxyNerMode::Hybrid
+    ) {
+        vault.enable_contextual_ner();
+    }
+    if matches!(config.ner_mode, ProxyNerMode::Http | ProxyNerMode::Hybrid) {
+        let endpoint = config
+            .ner_endpoint
+            .clone()
+            .ok_or_else(|| "--ner-mode http|hybrid requires --ner-endpoint".to_string())?;
+        let mut http_cfg = pii_ner::HttpNerConfig::new(endpoint);
+        http_cfg.format = config.ner_format;
+        http_cfg.timeout = config.ner_timeout;
+        http_cfg.min_confidence = config.ner_min_confidence;
+        let client = pii_ner::HttpNerRecognizer::new(http_cfg)
+            .map_err(|e| format!("Failed to initialize HTTP NER recognizer: {}", e))?;
+        vault.add_recognizer(Arc::new(client));
+    }
     Ok(vault)
 }
 
@@ -1191,6 +1377,11 @@ OPTIONS:
     --max-line-bytes <bytes>   Maximum inbound/outbound line size [default: 16777216]
     --store-key-prefix <pfx>   Redis/Valkey hash key prefix [default: pii:v1]
     --store-timeout <ms>       Redis/Valkey connect/read/write timeout [default: 500]
+    --ner-mode <mode>          off | contextual | http | hybrid [default: off]
+    --ner-endpoint <url>       External HTTP NER sidecar URL (GLiNER / Presidio)
+    --ner-format <fmt>         generic | presidio [default: generic]
+    --ner-timeout <ms>         HTTP NER sidecar timeout in ms [default: 500]
+    --ner-min-confidence <f>   Minimum NER confidence 0.0..=1.0 [default: 0.5]
     -h, --help                 Show this help
     -V, --version              Show version
 
@@ -1204,6 +1395,11 @@ ENVIRONMENT:
     PII_SHIELD_MAX_LINE_BYTES  Alias for --max-line-bytes
     PII_SHIELD_STORE_KEY_PREFIX Alias for --store-key-prefix
     PII_SHIELD_STORE_TIMEOUT   Alias for --store-timeout
+    PII_SHIELD_NER_MODE        Alias for --ner-mode
+    PII_SHIELD_NER_ENDPOINT    Alias for --ner-endpoint
+    PII_SHIELD_NER_FORMAT      Alias for --ner-format
+    PII_SHIELD_NER_TIMEOUT     Alias for --ner-timeout
+    PII_SHIELD_NER_MIN_CONFIDENCE Alias for --ner-min-confidence
 
 Fail-closed: unknown flags, invalid rules, unknown locales, or an empty catalog
 exits with status code 2. Running without a child command enters STDIO filter
@@ -1224,6 +1420,11 @@ fn main() {
         "PII_SHIELD_MAX_LINE_BYTES",
         "PII_SHIELD_STORE_KEY_PREFIX",
         "PII_SHIELD_STORE_TIMEOUT",
+        "PII_SHIELD_NER_MODE",
+        "PII_SHIELD_NER_ENDPOINT",
+        "PII_SHIELD_NER_FORMAT",
+        "PII_SHIELD_NER_TIMEOUT",
+        "PII_SHIELD_NER_MIN_CONFIDENCE",
     ];
     let env_vars: HashMap<String, String> = env_keys
         .iter()

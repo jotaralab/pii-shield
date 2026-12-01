@@ -62,11 +62,14 @@ module PiiShield
     attach_function :pii_vault_set_token_format, %i[pointer uint8], :void
     attach_function :pii_vault_set_stateless_mode, %i[pointer bool], :void
     attach_function :pii_vault_is_stateless_mode, [:pointer], :bool
+    attach_function :pii_vault_set_contextual_ner, %i[pointer bool], :void
+    attach_function :pii_vault_is_ner_enabled, [:pointer], :bool
 
     # ---- redaction / rehydration ------------------------------------------------
     # NOTE: return_type must be :pointer, never :string, so the returned Rust
     # heap pointer can be freed with pii_string_free (leak prevention).
     attach_function :pii_vault_redact, %i[pointer string], :pointer
+    attach_function :pii_vault_redact_with_extra_spans_json, %i[pointer string string], :pointer
     attach_function :pii_vault_redact_json, %i[pointer string], :pointer
     attach_function :pii_vault_rehydrate, %i[pointer string], :pointer
     attach_function :pii_vault_rehydrate_for_tool, %i[pointer string bool], :pointer
@@ -236,9 +239,31 @@ module PiiShield
       with_handle { |h| FFILib.pii_vault_is_stateless_mode(h) }
     end
 
+    def set_contextual_ner(enabled)
+      raise ArgumentError, "enabled must be true or false" unless enabled == true || enabled == false
+
+      with_handle { |h| FFILib.pii_vault_set_contextual_ner(h, enabled) }
+      nil
+    end
+
+    def ner_enabled?
+      with_handle { |h| FFILib.pii_vault_is_ner_enabled(h) }
+    end
+
     def redact(text)
       PiiShield.validate_cstring!(text, "text")
       with_handle { |h| result_or_fail(FFILib.take_string(FFILib.pii_vault_redact(h, text)), "redact") }
+    end
+
+    def redact_with_extra_spans_json(text, spans_json)
+      PiiShield.validate_cstring!(text, "text")
+      PiiShield.validate_cstring!(spans_json, "spans_json")
+      with_handle do |h|
+        result_or_fail(
+          FFILib.take_string(FFILib.pii_vault_redact_with_extra_spans_json(h, text, spans_json)),
+          "redact_with_extra_spans_json"
+        )
+      end
     end
 
     def redact_json(payload)

@@ -1,8 +1,10 @@
 use crate::catalog::PiiCatalog;
 use crate::checksum::validate_by_name;
+use crate::ner::{merge_matches, ContextualNerRecognizer, EntityRecognizer, NerConfig, NerSpan};
 use regex_automata::meta::{Config, Regex};
 use regex_automata::{Anchored, Input};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EntityType {
@@ -17,6 +19,11 @@ pub enum EntityType {
     PhoneUs,
     PhoneEu,
     PhoneSg,
+    Person,
+    Address,
+    Location,
+    Organization,
+    SocialHandle,
     Custom(String),
 }
 
@@ -34,6 +41,11 @@ impl EntityType {
             EntityType::PhoneUs => "PHONE_US",
             EntityType::PhoneEu => "PHONE_EU",
             EntityType::PhoneSg => "PHONE_SG",
+            EntityType::Person => "PERSON",
+            EntityType::Address => "ADDRESS",
+            EntityType::Location => "LOCATION",
+            EntityType::Organization => "ORGANIZATION",
+            EntityType::SocialHandle => "SOCIAL_HANDLE",
             EntityType::Custom(s) => s.as_str(),
         }
     }
@@ -51,6 +63,11 @@ impl EntityType {
             "PHONE_US" => EntityType::PhoneUs,
             "PHONE_EU" => EntityType::PhoneEu,
             "PHONE_SG" => EntityType::PhoneSg,
+            "PERSON" => EntityType::Person,
+            "ADDRESS" => EntityType::Address,
+            "LOCATION" => EntityType::Location,
+            "ORGANIZATION" => EntityType::Organization,
+            "SOCIAL_HANDLE" => EntityType::SocialHandle,
             other => EntityType::Custom(other.to_string()),
         }
     }
@@ -63,6 +80,7 @@ pub struct EntityMatch {
     pub end: usize,
 }
 
+#[derive(Clone)]
 struct CompiledRule {
     entity_type: EntityType,
     validator: String,
@@ -116,7 +134,7 @@ fn contains_keyword(haystack: &[u8], needle: &[u8]) -> bool {
 /// (`_`, `-`, `.`, ` `), or a camelCase / letter-digit transition. Plain
 /// subword hits such as `"dl"` inside `"bundle"` or `"buildLog"` are rejected.
 #[inline]
-fn contains_key_fragment(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains_key_fragment(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || needle.len() > haystack.len() {
         return false;
     }
@@ -156,9 +174,41 @@ fn is_identifier_boundary(prev: u8, curr: u8) -> bool {
         || (prev.is_ascii_alphabetic() != curr.is_ascii_alphabetic())
 }
 
+/// Returns true when `[start, end)` lies inside a `<PII:...>` sealed token.
+fn inside_sealed_token(bytes: &[u8], start: usize, end: usize) -> bool {
+    // Search backwards for `<` without crossing `>` or whitespace.
+    let mut left = start;
+    while left > 0 {
+        left -= 1;
+        let b = bytes[left];
+        if b == b'<' {
+            if bytes[left..].starts_with(b"<PII:") {
+                // Verify a closing `>` exists at or after `end` with only token bytes.
+                for (offset, &c) in bytes[left + 5..].iter().enumerate() {
+                    let pos = left + 5 + offset;
+                    if c == b'>' {
+                        return pos >= end;
+                    }
+                    if !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_' || c == b':') {
+                        return false;
+                    }
+                }
+            }
+            return false;
+        }
+        if !(b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b':') {
+            return false;
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
 pub struct PiiScanner {
     multi_regex: Regex,
     rules: Vec<CompiledRule>,
+    recognizers: Vec<Arc<dyn EntityRecognizer>>,
+    ner_config: NerConfig,
 }
 
 impl Default for PiiScanner {
@@ -221,11 +271,50 @@ impl PiiScanner {
         Ok(Self {
             multi_regex,
             rules: compiled_rules,
+            recognizers: Vec::new(),
+            ner_config: NerConfig::default(),
         })
     }
 
-    /// Scans text using the 3-Stage Cascading Sieve with UTF-8 safe context scoring
-    /// and multi-rule candidate evaluation at overlapping spans.
+    /// Attaches a pluggable Stage-4 [`EntityRecognizer`] (builder pattern).
+    pub fn with_recognizer(mut self, recognizer: Arc<dyn EntityRecognizer>) -> Self {
+        self.recognizers.push(recognizer);
+        self
+    }
+
+    /// Attaches the built-in zero-ML [`ContextualNerRecognizer`] (builder pattern).
+    pub fn with_contextual_ner(self) -> Self {
+        self.with_recognizer(Arc::new(ContextualNerRecognizer::new()))
+    }
+
+    /// Appends a Stage-4 [`EntityRecognizer`] in place.
+    pub fn add_recognizer(&mut self, recognizer: Arc<dyn EntityRecognizer>) {
+        self.recognizers.push(recognizer);
+    }
+
+    /// Removes all attached Stage-4 [`EntityRecognizer`]s.
+    pub fn clear_recognizers(&mut self) {
+        self.recognizers.clear();
+    }
+
+    /// Returns true if at least one Stage-4 [`EntityRecognizer`] is attached.
+    pub fn has_recognizers(&self) -> bool {
+        !self.recognizers.is_empty()
+    }
+
+    /// Configures NER confidence threshold and enabled entity types.
+    pub fn set_ner_config(&mut self, config: NerConfig) {
+        self.ner_config = config;
+    }
+
+    /// Returns the active [`NerConfig`].
+    pub fn ner_config(&self) -> &NerConfig {
+        &self.ner_config
+    }
+
+    /// Scans text using the 3-Stage Cascading Sieve (plus any attached Stage-4
+    /// NER recognizers) with UTF-8 safe context scoring and multi-rule candidate
+    /// evaluation at overlapping spans.
     pub fn scan(&self, text: &str) -> Vec<EntityMatch> {
         self.scan_with_context(text, None)
     }
@@ -236,6 +325,18 @@ impl PiiScanner {
     /// `key_context` participates in both the `require_context` hard gate and
     /// the `+25` keyword bonus (without the ±25 window scan of free text).
     pub fn scan_with_context(&self, text: &str, key_context: Option<&str>) -> Vec<EntityMatch> {
+        self.scan_with_context_and_extra_spans(text, key_context, &[])
+    }
+
+    /// Runs the full scanner pipeline and merges externally supplied [`NerSpan`]s
+    /// (for example from an async HTTP NER sidecar) using deterministic overlap
+    /// resolution where structured DFA matches always take precedence.
+    pub fn scan_with_context_and_extra_spans(
+        &self,
+        text: &str,
+        key_context: Option<&str>,
+        extra_spans: &[NerSpan],
+    ) -> Vec<EntityMatch> {
         let mut results = Vec::new();
         let mut pos = 0;
         let text_bytes = text.as_bytes();
@@ -298,7 +399,22 @@ impl PiiScanner {
             }
         }
 
-        results
+        // Never match inside an existing `<PII:...>` sealed token so re-redacting
+        // already-redacted text is strictly idempotent even when random hex bytes
+        // happen to contain a valid numeric pattern.
+        results.retain(|m| !inside_sealed_token(text_bytes, m.start, m.end));
+
+        if self.recognizers.is_empty() && extra_spans.is_empty() {
+            return results;
+        }
+
+        let mut ner_spans = Vec::with_capacity(extra_spans.len());
+        for recognizer in &self.recognizers {
+            ner_spans.extend(recognizer.recognize(text, key_context));
+        }
+        ner_spans.extend_from_slice(extra_spans);
+
+        merge_matches(text, results, &ner_spans, &self.ner_config)
     }
 
     /// Evaluates all compiled rules anchored at `match_start` and returns the

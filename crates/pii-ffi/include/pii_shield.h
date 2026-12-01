@@ -74,6 +74,10 @@ struct PiiVaultHandle *pii_vault_new_with_locales_and_key(const char *locales,
 
 void pii_vault_set_stateless_mode(struct PiiVaultHandle *ptr, bool enabled);
 
+void pii_vault_set_contextual_ner(struct PiiVaultHandle *ptr, bool enabled);
+
+bool pii_vault_is_ner_enabled(const struct PiiVaultHandle *ptr);
+
 void pii_vault_set_token_format(struct PiiVaultHandle *ptr, uint8_t format_id);
 
 char *pii_vault_export_sealed_entries_json(const struct PiiVaultHandle *ptr,
@@ -96,6 +100,10 @@ bool pii_vault_import_sealed_state(struct PiiVaultHandle *ptr,
 void pii_vault_free(struct PiiVaultHandle *ptr);
 
 char *pii_vault_redact(struct PiiVaultHandle *ptr, const char *input);
+
+char *pii_vault_redact_with_extra_spans_json(struct PiiVaultHandle *ptr,
+                                             const char *input,
+                                             const char *spans_json);
 
 char *pii_vault_redact_json(struct PiiVaultHandle *ptr, const char *payload);
 

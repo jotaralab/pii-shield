@@ -10,6 +10,7 @@ description = "HTTP/JSON + MCP Streamable HTTP server exposing pii-core redactio
 
 [dependencies]
 pii-core = { path = "../pii-core", version = "0.1.0" }
+pii-ner = { path = "../pii-ner", version = "0.1.0" }
 pii-store-redis = { path = "../pii-store-redis", version = "0.1.0" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }

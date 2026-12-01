@@ -386,6 +386,52 @@ static ERL_NIF_TERM vault_is_stateless_mode_nif(ErlNifEnv *env, int argc,
                                               : enif_make_atom(env, "false");
 }
 
+static ERL_NIF_TERM vault_set_contextual_ner_nif(ErlNifEnv *env, int argc,
+                                                 const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    PiiVaultHandle *vault = NULL;
+    ErlNifSInt64 enabled = 0;
+    if (!get_vault(env, argv[0], &vault) || !enif_get_int64(env, argv[1], &enabled)) {
+        return enif_make_badarg(env);
+    }
+    pii_vault_set_contextual_ner(vault, enabled != 0);
+    return atom_ok;
+}
+
+static ERL_NIF_TERM vault_is_ner_enabled_nif(ErlNifEnv *env, int argc,
+                                             const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    PiiVaultHandle *vault = NULL;
+    if (!get_vault(env, argv[0], &vault)) {
+        return enif_make_badarg(env);
+    }
+    return pii_vault_is_ner_enabled(vault) ? enif_make_atom(env, "true")
+                                           : enif_make_atom(env, "false");
+}
+
+static ERL_NIF_TERM vault_redact_with_extra_spans_json_nif(ErlNifEnv *env, int argc,
+                                                           const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    PiiVaultHandle *vault = NULL;
+    char *text = NULL;
+    char *spans_json = NULL;
+    int rc_text = get_binary_cstring(env, argv[1], &text);
+    int rc_spans = get_binary_cstring(env, argv[2], &spans_json);
+    if (!get_vault(env, argv[0], &vault) || rc_text != 1 || rc_spans != 1) {
+        if (rc_text == 1) {
+            enif_free(text);
+        }
+        if (rc_spans == 1) {
+            enif_free(spans_json);
+        }
+        return enif_make_badarg(env);
+    }
+    char *result = pii_vault_redact_with_extra_spans_json(vault, text, spans_json);
+    enif_free(text);
+    enif_free(spans_json);
+    return owned_string_result(env, result);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Redaction / rehydration                                                     */
 /* -------------------------------------------------------------------------- */
@@ -630,7 +676,10 @@ static ErlNifFunc nif_funcs[] = {
     {"vault_set_token_format", 2, vault_set_token_format_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"vault_set_stateless_mode", 2, vault_set_stateless_mode_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"vault_is_stateless_mode", 1, vault_is_stateless_mode_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"vault_set_contextual_ner", 2, vault_set_contextual_ner_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"vault_is_ner_enabled", 1, vault_is_ner_enabled_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"vault_redact", 2, vault_redact_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"vault_redact_with_extra_spans_json", 3, vault_redact_with_extra_spans_json_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"vault_redact_json", 2, vault_redact_json_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"vault_rehydrate", 2, vault_rehydrate_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"vault_rehydrate_for_tool", 3, vault_rehydrate_for_tool_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},

@@ -123,9 +123,18 @@ class _Lib:
         lib.pii_vault_is_stateless_mode.argtypes = [v]
         lib.pii_vault_is_stateless_mode.restype = ctypes.c_bool
 
+        lib.pii_vault_set_contextual_ner.argtypes = [v, ctypes.c_bool]
+        lib.pii_vault_set_contextual_ner.restype = None
+
+        lib.pii_vault_is_ner_enabled.argtypes = [v]
+        lib.pii_vault_is_ner_enabled.restype = ctypes.c_bool
+
         # -- redaction / rehydration ----------------------------------------
         lib.pii_vault_redact.argtypes = [v, ctypes.c_char_p]
         lib.pii_vault_redact.restype = v
+
+        lib.pii_vault_redact_with_extra_spans_json.argtypes = [v, ctypes.c_char_p, ctypes.c_char_p]
+        lib.pii_vault_redact_with_extra_spans_json.restype = v
 
         lib.pii_vault_redact_json.argtypes = [v, ctypes.c_char_p]
         lib.pii_vault_redact_json.restype = v

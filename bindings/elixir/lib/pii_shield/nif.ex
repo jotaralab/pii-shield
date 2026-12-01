@@ -14,7 +14,10 @@ defmodule PiiShield.Nif do
     vault_set_token_format: 2,
     vault_set_stateless_mode: 2,
     vault_is_stateless_mode: 1,
+    vault_set_contextual_ner: 2,
+    vault_is_ner_enabled: 1,
     vault_redact: 2,
+    vault_redact_with_extra_spans_json: 3,
     vault_redact_json: 2,
     vault_rehydrate: 2,
     vault_rehydrate_for_tool: 3,
@@ -98,8 +101,19 @@ defmodule PiiShield.Nif do
   @spec vault_is_stateless_mode(reference()) :: boolean()
   def vault_is_stateless_mode(_vault), do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec vault_set_contextual_ner(reference(), integer()) :: :ok
+  def vault_set_contextual_ner(_vault, _enabled), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec vault_is_ner_enabled(reference()) :: boolean()
+  def vault_is_ner_enabled(_vault), do: :erlang.nif_error(:nif_not_loaded)
+
   @spec vault_redact(reference(), binary()) :: {:ok, String.t()} | {:error, atom()}
   def vault_redact(_vault, _text), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec vault_redact_with_extra_spans_json(reference(), binary(), binary()) ::
+          {:ok, String.t()} | {:error, atom()}
+  def vault_redact_with_extra_spans_json(_vault, _text, _spans_json),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   @spec vault_redact_json(reference(), binary()) :: {:ok, String.t()} | {:error, atom()}
   def vault_redact_json(_vault, _payload), do: :erlang.nif_error(:nif_not_loaded)

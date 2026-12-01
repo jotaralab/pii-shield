@@ -98,6 +98,37 @@ pub fn stream_next_buf_len(cur_len: usize, cap: usize, is_valid_char: bool) -> (
     }
 }
 
+/// Proves half-open span overlap check is exact and symmetric.
+pub fn ner_spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> (overlaps: bool)
+    ensures
+        overlaps == (a_start < b_end && b_start < a_end),
+        overlaps == (b_start < a_end && a_start < b_end),
+{
+    a_start < b_end && b_start < a_end
+}
+
+/// Proves Stage-4 NER span acceptance enforces bounds safety, confidence
+/// threshold gating, and strict DFA precedence (an accepted NER span can
+/// never overlap an existing structured DFA match).
+pub fn accept_ner_span_over_dfa(
+    dfa_start: usize,
+    dfa_end: usize,
+    ner_start: usize,
+    ner_end: usize,
+    text_len: usize,
+    conf_ok: bool,
+) -> (accepted: bool)
+    ensures
+        accepted ==> (ner_start < ner_end && ner_end <= text_len),
+        accepted ==> conf_ok,
+        accepted ==> !(ner_start < dfa_end && dfa_start < ner_end),
+{
+    if ner_start >= ner_end || ner_end > text_len || !conf_ok {
+        return false;
+    }
+    !ner_spans_overlap(ner_start, ner_end, dfa_start, dfa_end)
+}
+
 } // verus!
 
 fn main() {}
