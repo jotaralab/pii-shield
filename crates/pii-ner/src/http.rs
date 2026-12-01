@@ -236,9 +236,11 @@ impl HttpNerRecognizer {
         }
         req.push_str("\r\n");
 
+        let mut payload = Vec::with_capacity(req.len() + body_bytes.len());
+        payload.extend_from_slice(req.as_bytes());
+        payload.extend_from_slice(&body_bytes);
         stream
-            .write_all(req.as_bytes())
-            .and_then(|_| stream.write_all(&body_bytes))
+            .write_all(&payload)
             .map_err(|e| NerError::Transport(format!("write to NER sidecar failed: {e}")))?;
 
         let mut raw_resp = Vec::with_capacity(4096);

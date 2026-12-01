@@ -174,6 +174,35 @@ fn is_identifier_boundary(prev: u8, curr: u8) -> bool {
         || (prev.is_ascii_alphabetic() != curr.is_ascii_alphabetic())
 }
 
+/// Returns true when `[start, end)` lies inside a `<PII:...>` sealed token.
+fn inside_sealed_token(bytes: &[u8], start: usize, end: usize) -> bool {
+    // Search backwards for `<` without crossing `>` or whitespace.
+    let mut left = start;
+    while left > 0 {
+        left -= 1;
+        let b = bytes[left];
+        if b == b'<' {
+            if bytes[left..].starts_with(b"<PII:") {
+                // Verify a closing `>` exists at or after `end` with only token bytes.
+                for (offset, &c) in bytes[left + 5..].iter().enumerate() {
+                    let pos = left + 5 + offset;
+                    if c == b'>' {
+                        return pos >= end;
+                    }
+                    if !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_' || c == b':') {
+                        return false;
+                    }
+                }
+            }
+            return false;
+        }
+        if !(b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b':') {
+            return false;
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct PiiScanner {
     multi_regex: Regex,
@@ -369,6 +398,11 @@ impl PiiScanner {
                 pos = next_pos;
             }
         }
+
+        // Never match inside an existing `<PII:...>` sealed token so re-redacting
+        // already-redacted text is strictly idempotent even when random hex bytes
+        // happen to contain a valid numeric pattern.
+        results.retain(|m| !inside_sealed_token(text_bytes, m.start, m.end));
 
         if self.recognizers.is_empty() && extra_spans.is_empty() {
             return results;
