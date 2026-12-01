@@ -77,5 +77,12 @@ jobs:
           unzip -q /tmp/verus.zip -d /tmp/verus
           VERUS_BIN=$(find /tmp/verus -type f -name verus | head -n 1)
           echo "$(dirname "$VERUS_BIN")" >> "$GITHUB_PATH"
+          REQUIRED_TC=$("$VERUS_BIN" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+-x86_64-unknown-linux-gnu' | head -n 1 || true)
+          if [ -z "$REQUIRED_TC" ]; then
+            REQUIRED_TC=$("$VERUS_BIN" formal/verus/pii_core_proofs.rs 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+-x86_64-unknown-linux-gnu' | head -n 1 || true)
+          fi
+          if [ -n "$REQUIRED_TC" ]; then
+            rustup toolchain install "$REQUIRED_TC" --profile minimal
+          fi
       - name: Run Verus proofs
         run: ./scripts/verify-formal.sh --verus
