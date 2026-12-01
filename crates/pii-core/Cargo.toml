@@ -24,3 +24,10 @@ getrandom = { version = "0.2", features = ["js"] }
 [[bench]]
 name = "scanner_bench"
 harness = false
+
+[dev-dependencies]
+proptest = "1.6"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+

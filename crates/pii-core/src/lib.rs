@@ -11,3 +11,6 @@ pub use vault::{
     InMemoryVaultStore, PiiSessionVault, PiiVaultStore, SecurityError, SecurityPolicy, TokenFormat,
     ToolTrustLevel,
 };
+
+#[cfg(kani)]
+mod formal_kani;

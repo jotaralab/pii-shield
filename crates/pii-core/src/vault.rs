@@ -64,7 +64,7 @@ impl std::error::Error for SecurityError {}
 
 const BASE36_CHARS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-fn encode_base36(mut val: u64, min_len: usize) -> String {
+pub(crate) fn encode_base36(mut val: u64, min_len: usize) -> String {
     let mut buf = Vec::with_capacity(min_len.max(1));
     while val > 0 {
         buf.push(BASE36_CHARS[(val % 36) as usize]);
@@ -83,7 +83,7 @@ fn encode_base36(mut val: u64, min_len: usize) -> String {
 /// `CompactHash` suffixes are 6+ base36 chars and may be all digits; treating
 /// one as a sequential counter would jump the counter to ~1_000_000. Cap the
 /// length and reject leading zeros so only real sequential tokens qualify.
-fn sequential_suffix(token: &str) -> Option<u64> {
+pub(crate) fn sequential_suffix(token: &str) -> Option<u64> {
     let inner = token.strip_prefix('<')?.strip_suffix('>')?;
     let suffix = inner.rsplit_once('_')?.1;
     if suffix.is_empty() || suffix.starts_with('0') || suffix.len() >= 6 {
@@ -93,7 +93,7 @@ fn sequential_suffix(token: &str) -> Option<u64> {
 }
 
 #[inline]
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
