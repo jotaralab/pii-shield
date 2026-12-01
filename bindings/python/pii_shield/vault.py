@@ -165,6 +165,20 @@ class PiiSessionVault:
                 raise ValueError("PiiSessionVault is closed")
             return bool(self._lib.cdll.pii_vault_is_stateless_mode(self._handle))
 
+    def set_contextual_ner(self, enabled: bool) -> None:
+        """Enable or disable the built-in zero-ML contextual NER recognizer."""
+        with self._lock:
+            if self._handle is None:
+                raise ValueError("PiiSessionVault is closed")
+            self._lib.cdll.pii_vault_set_contextual_ner(self._handle, bool(enabled))
+
+    def is_ner_enabled(self) -> bool:
+        """Whether any Stage-4 NER recognizer is active on this vault."""
+        with self._lock:
+            if self._handle is None:
+                raise ValueError("PiiSessionVault is closed")
+            return bool(self._lib.cdll.pii_vault_is_ner_enabled(self._handle))
+
     # -- redaction (write-locked) -------------------------------------------------
     def redact(self, text: str) -> str:
         encoded = _encode_cstr(text, "text")
@@ -174,6 +188,22 @@ class PiiSessionVault:
             ptr = self._lib.cdll.pii_vault_redact(self._handle, encoded)
             if not ptr:
                 raise RuntimeError("pii-shield native call failed in redact")
+            return read_and_free(self._lib, ptr) or ""
+
+    def redact_with_extra_spans_json(self, text: str, spans_json: str) -> str:
+        """Redact text while merging caller-supplied NER spans (JSON array of NerSpan)."""
+        encoded_text = _encode_cstr(text, "text")
+        encoded_spans = _encode_cstr(spans_json, "spans_json")
+        with self._lock:
+            if self._handle is None:
+                raise ValueError("PiiSessionVault is closed")
+            ptr = self._lib.cdll.pii_vault_redact_with_extra_spans_json(
+                self._handle, encoded_text, encoded_spans
+            )
+            if not ptr:
+                raise RuntimeError(
+                    "pii-shield native call failed in redact_with_extra_spans_json"
+                )
             return read_and_free(self._lib, ptr) or ""
 
     def redact_json(self, payload: str) -> str:

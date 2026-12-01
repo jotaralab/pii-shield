@@ -9,6 +9,7 @@ WORKDIR /app
 # Fetch dependencies first for layer caching.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/pii-core/Cargo.toml     crates/pii-core/Cargo.toml
+COPY crates/pii-ner/Cargo.toml      crates/pii-ner/Cargo.toml
 COPY crates/pii-wasm/Cargo.toml     crates/pii-wasm/Cargo.toml
 COPY crates/pii-ffi/Cargo.toml      crates/pii-ffi/Cargo.toml
 COPY crates/pii-mcp-proxy/Cargo.toml crates/pii-mcp-proxy/Cargo.toml
@@ -17,7 +18,7 @@ COPY crates/pii-server/Cargo.toml   crates/pii-server/Cargo.toml
 
 # Stub sources so `cargo build` can link the workspace and populate the
 # dependency cache without compiling project code.
-RUN for crate in pii-core pii-wasm pii-ffi pii-store-redis pii-server; do \
+RUN for crate in pii-core pii-ner pii-wasm pii-ffi pii-store-redis pii-server; do \
       mkdir -p crates/$crate/src && \
       echo "" > crates/$crate/src/lib.rs; \
     done && \

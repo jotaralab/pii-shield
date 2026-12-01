@@ -267,6 +267,71 @@ pub unsafe extern "C" fn pii_vault_set_stateless_mode(ptr: *mut PiiVaultHandle, 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pii_vault_set_contextual_ner(ptr: *mut PiiVaultHandle, enabled: bool) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let handle = &*ptr;
+        if let Ok(mut vault) = handle.0.write() {
+            vault.set_contextual_ner(enabled);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pii_vault_is_ner_enabled(ptr: *const PiiVaultHandle) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let handle = &*ptr;
+        handle
+            .0
+            .read()
+            .map(|vault| vault.is_ner_enabled())
+            .unwrap_or(false)
+    }))
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pii_vault_redact_with_extra_spans_json(
+    ptr: *mut PiiVaultHandle,
+    input: *const c_char,
+    spans_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ptr.is_null() || input.is_null() || spans_json.is_null() {
+            return ptr::null_mut();
+        }
+        let input_str = match CStr::from_ptr(input).to_str() {
+            Ok(s) => s,
+            Err(_) => return ptr::null_mut(),
+        };
+        let spans_str = match CStr::from_ptr(spans_json).to_str() {
+            Ok(s) => s,
+            Err(_) => return ptr::null_mut(),
+        };
+        let extra_spans: Vec<pii_core::NerSpan> = match serde_json::from_str(spans_str) {
+            Ok(s) => s,
+            Err(_) => return ptr::null_mut(),
+        };
+        let handle = &*ptr;
+        let mut vault = match handle.0.write() {
+            Ok(g) => g,
+            Err(_) => return ptr::null_mut(),
+        };
+        let (redacted, _) = vault.redact_with_extra_spans(input_str, &extra_spans);
+        match CString::new(redacted) {
+            Ok(s) => s.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pii_vault_export_sealed_entries_json(
     ptr: *const PiiVaultHandle,
     aad: *const c_char,

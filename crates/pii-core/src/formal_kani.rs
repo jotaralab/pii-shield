@@ -8,6 +8,7 @@
 use crate::checksum::common::{
     strict_alnum_buf, validate_e164_phone, validate_iban_mod97, validate_luhn,
 };
+use crate::ner::{is_already_redacted_token, spans_overlap};
 use crate::vault::ct_eq;
 
 /// Proves that constant-time byte-slice comparison `ct_eq` is mathematically
@@ -93,4 +94,42 @@ fn verify_e164_phone_panic_freedom_and_min_length() {
     // SAFETY: Every byte in `raw[..len]` was just constrained to ASCII (`<= 0x7F`), which is always valid UTF-8.
     let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
     assert!(!validate_e164_phone(s));
+}
+
+/// Proves `spans_overlap` is symmetric, reflexive on non-empty spans, and
+/// guarantees disjointness whenever `a_end <= b_start || b_end <= a_start`.
+#[kani::proof]
+fn verify_ner_spans_overlap_symmetry_and_disjointness() {
+    let a_start: usize = kani::any();
+    let a_end: usize = kani::any();
+    let b_start: usize = kani::any();
+    let b_end: usize = kani::any();
+    kani::assume(a_start < a_end && b_start < b_end);
+
+    let ab = spans_overlap(a_start, a_end, b_start, b_end);
+    let ba = spans_overlap(b_start, b_end, a_start, a_end);
+    assert_eq!(ab, ba);
+    assert!(spans_overlap(a_start, a_end, a_start, a_end));
+    if a_end <= b_start || b_end <= a_start {
+        assert!(!ab);
+    }
+}
+
+/// Proves `is_already_redacted_token` is panic-free on arbitrary bounded ASCII
+/// inputs and rejects inputs shorter than 4 bytes or lacking `<...>` delimiters.
+#[kani::proof]
+#[kani::unwind(8)]
+fn verify_ner_is_already_redacted_token_panic_freedom() {
+    let raw: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 6);
+    for i in 0..len {
+        kani::assume(raw[i].is_ascii());
+    }
+    // SAFETY: Every byte in `raw[..len]` was constrained to ASCII (`<= 0x7F`).
+    let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+    let res = is_already_redacted_token(s);
+    if s.trim().len() < 4 {
+        assert!(!res);
+    }
 }

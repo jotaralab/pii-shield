@@ -1,10 +1,12 @@
 //! Shared application state and vault/session management.
 
-use crate::config::Config;
+use crate::config::{Config, NerMode};
 use metrics_exporter_prometheus::PrometheusHandle;
-use pii_core::{PiiCatalog, PiiScanner, PiiSessionVault, TokenFormat};
+use pii_core::{NerConfig, PiiCatalog, PiiScanner, PiiSessionVault, TokenFormat};
+use pii_ner::{HttpNerConfig, HttpNerRecognizer};
 use pii_store_redis::RedisVaultStore;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 
 /// Immutable state shared by all handlers.
@@ -12,6 +14,8 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     /// Shared pre-compiled scanner reused across all per-request vaults in O(1).
     pub scanner: Arc<PiiScanner>,
+    /// Optional external HTTP NER sidecar client (`PII_NER_MODE=http|hybrid`).
+    pub http_ner: Option<Arc<HttpNerRecognizer>>,
     /// Optional Redis-backed vault store (token format `redis`).
     pub store: Option<Arc<RedisVaultStore>>,
     /// Prometheus registry handle for `GET /metrics`.
@@ -29,7 +33,33 @@ impl AppState {
         let locale_refs: Vec<&str> = cfg.locales.iter().map(String::as_str).collect();
         let catalog =
             PiiCatalog::with_locales(&locale_refs).map_err(|e| format!("catalog: {e:?}"))?;
-        let scanner = Arc::new(PiiScanner::from_catalog(&catalog)?);
+        let mut scanner = PiiScanner::from_catalog(&catalog)?;
+        scanner.set_ner_config(NerConfig {
+            min_confidence: cfg.ner.min_confidence,
+            ..NerConfig::default()
+        });
+        if matches!(cfg.ner.mode, NerMode::Contextual | NerMode::Hybrid) {
+            scanner = scanner.with_contextual_ner();
+        }
+        let scanner = Arc::new(scanner);
+
+        let http_ner = match cfg.ner.mode {
+            NerMode::Http | NerMode::Hybrid => {
+                let endpoint = cfg.ner.endpoint_url.clone().ok_or_else(|| {
+                    "PII_NER_ENDPOINT is required for http/hybrid NER mode".to_string()
+                })?;
+                let mut http_cfg = HttpNerConfig::new(endpoint);
+                http_cfg.format = cfg.ner.format;
+                http_cfg.timeout = Duration::from_millis(cfg.ner.timeout_ms);
+                http_cfg.min_confidence = cfg.ner.min_confidence;
+                http_cfg.authorization = cfg.ner.auth_header.clone();
+                http_cfg.language = cfg.ner.language.clone();
+                let client = HttpNerRecognizer::new(http_cfg)
+                    .map_err(|e| format!("failed to initialize HTTP NER client: {e}"))?;
+                Some(Arc::new(client))
+            }
+            NerMode::Off | NerMode::Contextual => None,
+        };
 
         let store = match &cfg.redis_url {
             Some(url) => {
@@ -47,6 +77,7 @@ impl AppState {
         Ok(AppState {
             cfg: Arc::new(cfg),
             scanner,
+            http_ner,
             store,
             prometheus: crate::metrics::install(),
             shutdown: shutdown_rx,

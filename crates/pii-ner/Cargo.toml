@@ -1,0 +1,24 @@
+[package]
+name = "pii-ner"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Optional Named Entity Recognition (NER) backends for pii-shield: external HTTP sidecar client (GLiNER / Presidio / generic JSON), BIO/BIOES decoder, and optional local ONNX runtime inference."
+
+[features]
+default = ["http"]
+http = []
+onnx = ["dep:ort", "dep:tokenizers"]
+
+[dependencies]
+pii-core = { path = "../pii-core", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Optional local ONNX Runtime + HuggingFace tokenizers support for multilingual
+# token-classification NER models (e.g. XLM-RoBERTa, mDeBERTa, IndoBERT NER).
+ort = { version = "2.0.0-rc.10", optional = true }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"], optional = true }

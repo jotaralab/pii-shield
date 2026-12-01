@@ -5,7 +5,69 @@
 //! non-zero exit code.
 
 use pii_core::TokenFormat;
+use pii_ner::HttpNerFormat;
 use std::net::SocketAddr;
+
+/// NER execution mode for `pii-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NerMode {
+    /// Structured DFA + checksums only (default).
+    #[default]
+    Off,
+    /// Built-in zero-ML contextual NER (Indonesian + English names, addresses,
+    /// locations, organizations, social handles).
+    Contextual,
+    /// External HTTP NER sidecar only (GLiNER / Presidio / generic JSON).
+    Http,
+    /// Built-in contextual NER + external HTTP NER sidecar merged together.
+    Hybrid,
+}
+
+/// Optional NER configuration for `pii-server`.
+#[derive(Clone)]
+pub struct NerServerConfig {
+    pub mode: NerMode,
+    pub endpoint_url: Option<String>,
+    pub format: HttpNerFormat,
+    pub timeout_ms: u64,
+    pub min_confidence: f32,
+    pub auth_header: Option<String>,
+    pub fail_closed: bool,
+    pub language: String,
+}
+
+impl Default for NerServerConfig {
+    fn default() -> Self {
+        Self {
+            mode: NerMode::Off,
+            endpoint_url: None,
+            format: HttpNerFormat::Generic,
+            timeout_ms: 500,
+            min_confidence: 0.5,
+            auth_header: None,
+            fail_closed: false,
+            language: "en".to_string(),
+        }
+    }
+}
+
+impl std::fmt::Debug for NerServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NerServerConfig")
+            .field("mode", &self.mode)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("format", &self.format)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("min_confidence", &self.min_confidence)
+            .field(
+                "auth_header",
+                &self.auth_header.as_ref().map(|_| "<redacted>"),
+            )
+            .field("fail_closed", &self.fail_closed)
+            .field("language", &self.language)
+            .finish()
+    }
+}
 
 /// Resolved startup configuration.
 #[derive(Clone)]
@@ -25,6 +87,8 @@ pub struct Config {
     pub log_format: LogFormat,
     /// Enabled PII rule locales (default: `global,id,us,eu,sg`).
     pub locales: Vec<String>,
+    /// Optional Stage-4 NER configuration.
+    pub ner: NerServerConfig,
 }
 
 impl std::fmt::Debug for Config {
@@ -37,6 +101,7 @@ impl std::fmt::Debug for Config {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("log_format", &self.log_format)
             .field("locales", &self.locales)
+            .field("ner", &self.ner)
             .finish()
     }
 }
@@ -128,6 +193,8 @@ impl Config {
             }
         };
 
+        let ner = parse_ner_from_env()?;
+
         Ok(Config {
             bind_addr,
             token_format,
@@ -136,8 +203,91 @@ impl Config {
             max_body_bytes,
             log_format,
             locales,
+            ner,
         })
     }
+}
+
+fn parse_ner_from_env() -> Result<NerServerConfig, ConfigError> {
+    let mode_raw = env_opt("PII_NER_MODE")?
+        .or(env_opt("PII_SHIELD_NER_MODE")?)
+        .unwrap_or_else(|| "off".into())
+        .to_ascii_lowercase();
+
+    let mode = match mode_raw.as_str() {
+        "off" | "none" | "disabled" => NerMode::Off,
+        "contextual" | "heuristic" => NerMode::Contextual,
+        "http" | "sidecar" => NerMode::Http,
+        "hybrid" => NerMode::Hybrid,
+        other => {
+            return Err(ConfigError(format!(
+                "PII_NER_MODE: unknown value '{other}' (expected 'off', 'contextual', 'http', or 'hybrid')"
+            )))
+        }
+    };
+
+    let endpoint_url = env_opt("PII_NER_ENDPOINT")?.or(env_opt("PII_SHIELD_NER_ENDPOINT")?);
+    if matches!(mode, NerMode::Http | NerMode::Hybrid) && endpoint_url.is_none() {
+        return Err(ConfigError(
+            "PII_NER_ENDPOINT is required when PII_NER_MODE is 'http' or 'hybrid'".into(),
+        ));
+    }
+
+    let format_raw = env_opt("PII_NER_FORMAT")?
+        .unwrap_or_else(|| "generic".into())
+        .to_ascii_lowercase();
+    let format = match format_raw.as_str() {
+        "generic" | "gliner" => HttpNerFormat::Generic,
+        "presidio" => HttpNerFormat::Presidio,
+        other => {
+            return Err(ConfigError(format!(
+                "PII_NER_FORMAT: unknown value '{other}' (expected 'generic' or 'presidio')"
+            )))
+        }
+    };
+
+    let timeout_ms = match env_opt("PII_NER_TIMEOUT_MS")? {
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|&ms| ms > 0 && ms <= 30_000)
+            .ok_or_else(|| {
+                ConfigError("PII_NER_TIMEOUT_MS: must be an integer between 1 and 30000".into())
+            })?,
+        None => 500,
+    };
+
+    let min_confidence = match env_opt("PII_NER_MIN_CONFIDENCE")? {
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|&c| (0.0..=1.0).contains(&c))
+            .ok_or_else(|| {
+                ConfigError("PII_NER_MIN_CONFIDENCE: must be a float between 0.0 and 1.0".into())
+            })?,
+        None => 0.5,
+    };
+
+    let auth_header = env_opt("PII_NER_AUTH_HEADER")?;
+    let fail_closed = matches!(
+        env_opt("PII_NER_FAIL_CLOSED")?
+            .unwrap_or_else(|| "false".into())
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    let language = env_opt("PII_NER_LANGUAGE")?.unwrap_or_else(|| "en".into());
+
+    Ok(NerServerConfig {
+        mode,
+        endpoint_url,
+        format,
+        timeout_ms,
+        min_confidence,
+        auth_header,
+        fail_closed,
+        language,
+    })
 }
 
 /// `Ok(None)` when unset or empty; error when not valid UTF-8.
@@ -256,6 +406,7 @@ mod tests {
                 "eu".into(),
                 "sg".into(),
             ],
+            ner: NerServerConfig::default(),
         };
         assert_eq!(cfg.bind_addr.to_string(), "0.0.0.0:8080");
         assert!(cfg.redis_url.is_none());

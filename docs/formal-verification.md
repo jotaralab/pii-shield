@@ -26,6 +26,7 @@
 | **FV-08** | **Distributed Store Consistency**: Flushing and loading across pods preserves exact rehydration without cross-session leakage | Layer 1 (`proptest`), Layer 3 (`TLA+`) |
 | **FV-09** | **Panic-Freedom & Checksum Soundness**: Checksums and token parsers never panic on arbitrary input; `ct_eq` is exact | Layer 1 (`proptest`), Layer 2 (`Kani`), Layer 4 (`Verus`) |
 | **FV-10** | **Memory Safety & Zeroization**: Dropped sessions hold zero raw PII; `pii-ffi` C-ABI has zero UB | Layer 3 (`TLA+`), Layer 5 (`Miri`) |
+| **FV-11** | **Stage-4 NER Safety, DFA Precedence & Bijection**: NER span merging is panic-free, UTF-8-boundary valid, non-overlapping, preserves structured DFA matches unconditionally, and maintains round-trip bijection & trust-level non-interference | Layer 1 (`proptest`), Layer 2 (`Kani`), Layer 4 (`Verus`), Layer 5 (`Miri`) |
 
 ## Developer Workflow
 

@@ -28,6 +28,7 @@ fn test_state() -> std::sync::Arc<pii_server::state::AppState> {
                     "eu".into(),
                     "sg".into(),
                 ],
+                ner: pii_server::config::NerServerConfig::default(),
             };
             std::sync::Arc::new(pii_server::state::AppState::build(cfg).unwrap())
         })
@@ -374,6 +375,7 @@ async fn redis_mode_rejects_missing_session_id_with_400() {
             "eu".into(),
             "sg".into(),
         ],
+        ner: pii_server::config::NerServerConfig::default(),
     };
     let state = std::sync::Arc::new(pii_server::state::AppState::build(cfg).unwrap());
     let router = pii_server::api::router(state.clone()).merge(pii_server::mcp::router(state));
@@ -440,6 +442,7 @@ async fn redis_mode_persists_and_rehydrates_across_requests() {
             "eu".into(),
             "sg".into(),
         ],
+        ner: pii_server::config::NerServerConfig::default(),
     };
     let state = std::sync::Arc::new(pii_server::state::AppState::build(cfg).unwrap());
     let router = pii_server::api::router(state.clone()).merge(pii_server::mcp::router(state));
@@ -481,4 +484,110 @@ async fn redis_mode_persists_and_rehydrates_across_requests() {
     let (r_status, r_body) = decode(res_rehydrate).await;
     assert_eq!(r_status, StatusCode::OK);
     assert_eq!(r_body["text"], "Customer ada@example.com");
+}
+
+#[tokio::test]
+async fn whatsapp_hybrid_ner_redact_and_rehydrate_round_trip() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Spin up a mock external HTTP NER sidecar that detects a bare person name
+    // ("Rina Wijaya") without any intro cue.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp_body = r#"{"entities":[{"label":"PERSON","start":0,"end":11,"score":0.95}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let cfg = pii_server::config::Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        token_format: pii_core::TokenFormat::StatelessSealed,
+        seal_key: Some(zeroize::Zeroizing::new([99u8; 32])),
+        redis_url: None,
+        max_body_bytes: 1_048_576,
+        log_format: pii_server::config::LogFormat::Json,
+        locales: vec!["global".into(), "id".into()],
+        ner: pii_server::config::NerServerConfig {
+            mode: pii_server::config::NerMode::Hybrid,
+            endpoint_url: Some(format!("http://{addr}/v1/ner")),
+            ..Default::default()
+        },
+    };
+    let state = std::sync::Arc::new(pii_server::state::AppState::build(cfg).unwrap());
+    let router = pii_server::api::router(state);
+
+    let msg = "Rina Wijaya kirim ke Jl. Sudirman No. 45, Jakarta Selatan, IG @rina_w, email rina@example.com";
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/redact")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"text": msg}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = decode(res).await;
+    assert_eq!(status, StatusCode::OK);
+    let redacted = body["redacted_text"].as_str().unwrap().to_string();
+    assert!(
+        !redacted.contains("Rina Wijaya"),
+        "person leaked: {redacted}"
+    );
+    assert!(
+        !redacted.contains("Jl. Sudirman"),
+        "address leaked: {redacted}"
+    );
+    assert!(
+        !redacted.contains("@rina_w"),
+        "social handle leaked: {redacted}"
+    );
+    assert!(
+        !redacted.contains("rina@example.com"),
+        "email leaked: {redacted}"
+    );
+    assert!(
+        redacted.contains("<PII:PERSON:"),
+        "missing PERSON token: {redacted}"
+    );
+    assert!(
+        redacted.contains("<PII:ADDRESS:"),
+        "missing ADDRESS token: {redacted}"
+    );
+    assert!(
+        redacted.contains("<PII:SOCIAL_HANDLE:"),
+        "missing SOCIAL_HANDLE token: {redacted}"
+    );
+    assert!(
+        redacted.contains("<PII:EMAIL:"),
+        "missing EMAIL token: {redacted}"
+    );
+
+    // Round-trip rehydration restores the exact WhatsApp message.
+    let res2 = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rehydrate")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"text": redacted}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (r_status, r_body) = decode(res2).await;
+    assert_eq!(r_status, StatusCode::OK);
+    assert_eq!(r_body["text"], msg);
 }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/pii-core",
+    "crates/pii-ner",
     "crates/pii-wasm",
     "crates/pii-ffi",
     "crates/pii-mcp-proxy",

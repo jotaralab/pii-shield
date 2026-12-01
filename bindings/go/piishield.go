@@ -264,6 +264,31 @@ func (v *Vault) IsStatelessMode() (bool, error) {
 	return bool(C.pii_vault_is_stateless_mode(h)), nil
 }
 
+// SetContextualNER enables or disables the built-in zero-ML contextual NER
+// recognizer for Indonesian & English names, addresses, locations,
+// organizations, and social handles.
+func (v *Vault) SetContextualNER(enabled bool) error {
+	h, err := v.locked()
+	if err != nil {
+		return err
+	}
+	defer v.mu.RUnlock()
+	defer runtime.KeepAlive(v)
+	C.pii_vault_set_contextual_ner(h, C.bool(enabled))
+	return nil
+}
+
+// IsNEREnabled reports whether any Stage-4 NER recognizer is active on this vault.
+func (v *Vault) IsNEREnabled() (bool, error) {
+	h, err := v.locked()
+	if err != nil {
+		return false, err
+	}
+	defer v.mu.RUnlock()
+	defer runtime.KeepAlive(v)
+	return bool(C.pii_vault_is_ner_enabled(h)), nil
+}
+
 // Redact replaces detected PII in free-form text with reversible tokens.
 func (v *Vault) Redact(input string) (string, error) {
 	cs, err := cString(input)
@@ -278,6 +303,28 @@ func (v *Vault) Redact(input string) (string, error) {
 	defer v.mu.RUnlock()
 	defer runtime.KeepAlive(v)
 	return takeCString(C.pii_vault_redact(h, cs))
+}
+
+// RedactWithExtraSpansJSON redacts text while merging caller-supplied NER spans
+// serialized as a JSON array of NerSpan objects.
+func (v *Vault) RedactWithExtraSpansJSON(input, spansJSON string) (string, error) {
+	csInput, err := cString(input)
+	if err != nil {
+		return "", err
+	}
+	defer C.free(unsafe.Pointer(csInput))
+	csSpans, err := cString(spansJSON)
+	if err != nil {
+		return "", err
+	}
+	defer C.free(unsafe.Pointer(csSpans))
+	h, err := v.locked()
+	if err != nil {
+		return "", err
+	}
+	defer v.mu.RUnlock()
+	defer runtime.KeepAlive(v)
+	return takeCString(C.pii_vault_redact_with_extra_spans_json(h, csInput, csSpans))
 }
 
 // RedactJSON redacts string values of a JSON payload, leaving structure and

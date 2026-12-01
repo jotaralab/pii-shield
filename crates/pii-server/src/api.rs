@@ -169,7 +169,39 @@ async fn perform_redact(state: &AppState, req: TextRequest) -> Response {
         }
     }
 
-    let (redacted_text, matches) = vault.redact_with_matches(&req.text);
+    let extra_spans = if let Some(http_ner) = &state.http_ner {
+        let client = Arc::clone(http_ner);
+        let text_owned = req.text.clone();
+        match tokio::task::spawn_blocking(move || client.try_recognize(&text_owned)).await {
+            Ok(Ok(spans)) => spans,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "HTTP NER sidecar failed");
+                if state.cfg.ner.fail_closed {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "NER sidecar unavailable"})),
+                    )
+                        .into_response();
+                }
+                Vec::new()
+            }
+            Err(join_err) => {
+                tracing::warn!(?join_err, "HTTP NER task panicked");
+                if state.cfg.ner.fail_closed {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "NER sidecar unavailable"})),
+                    )
+                        .into_response();
+                }
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let (redacted_text, matches) = vault.redact_with_extra_spans(&req.text, &extra_spans);
     let mut counts: Vec<(pii_core::EntityType, u64)> = Vec::new();
     for m in &matches {
         match counts.iter_mut().find(|(t, _)| t == &m.entity_type) {
@@ -334,6 +366,7 @@ mod tests {
                 "eu".into(),
                 "sg".into(),
             ],
+            ner: crate::config::NerServerConfig::default(),
         };
         AppState::build(cfg).unwrap()
     }

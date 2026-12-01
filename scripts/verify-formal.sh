@@ -52,6 +52,8 @@ run_miri() {
   echo "==> [Layer 5] Running Miri UB & memory-safety checks (pii-core)..."
   if rustup toolchain list | grep -q nightly; then
     MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p pii-core --lib checksum::
+    MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p pii-core --lib ner::tests::normalizes_standard_ner_labels
+    MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p pii-core --lib ner::tests::merge_prefers_structured_dfa_over_overlapping_ner
   else
     echo "WARN: nightly toolchain with miri not installed. Install via: rustup toolchain install nightly --component miri --component rust-src"
     return 1
