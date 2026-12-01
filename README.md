@@ -263,6 +263,25 @@ Run `pii-mcp-proxy --help` / `--version` for the full CLI reference.
 
 ---
 
+## 🛡️ Formal Verification
+
+`pii-shield` enforces a **5-layer formal verification architecture** integrated into CI (`.github/workflows/formal-verification.yml`) and the local development workflow:
+
+1. **Property-Based E2E Invariants (`proptest`)**: Round-trip bijection, zero PII leakage, determinism, `ToolTrustLevel` non-interference, AAD/key isolation, arbitrary-chunk streaming equivalence, and tamper rejection (`crates/pii-core/tests/formal_invariants_e2e.rs`).
+2. **Bounded Model Checking (`Kani`)**: Exhaustive symbolic verification of `ct_eq`, `encode_base36`, `sequential_suffix`, and checksum validators (`crates/pii-core/src/formal_kani.rs`).
+3. **Protocol Model Checking (`TLA+` / `TLC`)**: Multi-session E2E state machine covering trust gating, distributed store sync, HMAC tamper detection, and zeroization (`formal/tla/PiiShieldE2E.tla`).
+4. **Deductive Mathematical Proofs (`Verus`)**: Unbounded inductive proofs for `ct_eq`, Luhn bounds, streaming buffer caps, and trust authorization (`formal/verus/pii_core_proofs.rs`).
+5. **UB & FFI Memory Safety (`Miri`)**: Undefined behavior checks across `pii-core` and `pii-ffi`.
+
+Run the local verification gate before opening a PR:
+```bash
+./scripts/verify-formal.sh --fast
+```
+
+See [docs/formal-verification.md](docs/formal-verification.md) for the full invariant traceability matrix and developer workflow.
+
+---
+
 ## 📄 License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
