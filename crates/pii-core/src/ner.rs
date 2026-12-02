@@ -1436,7 +1436,13 @@ mod tests {
         let jaksel_start = text.find("Jakarta Selatan").unwrap();
 
         let ner = vec![
-            NerSpan::new(EntityType::Address, addr_start, addr_end, 0.85, "contextual-ner"),
+            NerSpan::new(
+                EntityType::Address,
+                addr_start,
+                addr_end,
+                0.85,
+                "contextual-ner",
+            ),
             NerSpan::new(
                 EntityType::Person,
                 sudirman_start,
@@ -1455,7 +1461,10 @@ mod tests {
         let merged = merge_matches(text, Vec::new(), &ner, &NerConfig::default());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].entity_type, EntityType::Address);
-        assert_eq!(&text[merged[0].start..merged[0].end], "Jl. Sudirman No. 45 RT 02/RW 05, Jakarta Selatan");
+        assert_eq!(
+            &text[merged[0].start..merged[0].end],
+            "Jl. Sudirman No. 45 RT 02/RW 05, Jakarta Selatan"
+        );
     }
 
     #[test]
@@ -1479,7 +1488,9 @@ mod tests {
         let neg = "Halo gan, saya mau transfer via BCA ke Jakarta. Bang tolong cek resi.";
         let neg_spans = ner.recognize(neg, None);
         assert!(
-            neg_spans.iter().all(|s| s.entity_type != EntityType::Person),
+            neg_spans
+                .iter()
+                .all(|s| s.entity_type != EntityType::Person),
             "Unexpected PERSON in negative sample: {:?}",
             neg_spans
         );
