@@ -123,8 +123,11 @@ impl OnnxNerRecognizer {
             .iter()
             .any(|input| input.name() == "token_type_ids");
 
-        let tokenizer = Tokenizer::from_file(&config.tokenizer_path)
+        let mut tokenizer = Tokenizer::from_file(&config.tokenizer_path)
             .map_err(|e| NerError::InvalidConfig(format!("failed to load tokenizer: {e}")))?;
+        // Disable built-in tokenizer truncation so `try_recognize` observes the
+        // full sequence length and runs sliding-window chunking past `max_seq_len`.
+        let _ = tokenizer.with_truncation(None);
 
         Ok(Self {
             session: Mutex::new(session),
