@@ -94,6 +94,7 @@ pub struct OnnxNerRecognizer {
     tokenizer: Tokenizer,
     id2label: HashMap<usize, String>,
     max_seq_len: usize,
+    fixed_seq_len: Option<usize>,
     min_confidence: f32,
     needs_token_type_ids: bool,
 }
@@ -127,6 +128,20 @@ impl OnnxNerRecognizer {
             .iter()
             .any(|input| input.name() == "token_type_ids");
 
+        let fixed_seq_len = session
+            .inputs()
+            .iter()
+            .find(|input| input.name() == "input_ids")
+            .and_then(|input| input.dtype().tensor_shape())
+            .and_then(|shape| shape.get(1).copied())
+            .filter(|&dim| dim > 0)
+            .map(|dim| dim as usize);
+
+        let max_seq_len = match fixed_seq_len {
+            Some(fixed) => config.max_seq_len.max(16).min(fixed),
+            None => config.max_seq_len.max(16),
+        };
+
         let mut tokenizer = Tokenizer::from_file(&config.tokenizer_path)
             .map_err(|e| NerError::InvalidConfig(format!("failed to load tokenizer: {e}")))?;
         // Disable built-in tokenizer truncation so `try_recognize` observes the
@@ -137,7 +152,8 @@ impl OnnxNerRecognizer {
             session: Mutex::new(session),
             tokenizer,
             id2label: config.id2label,
-            max_seq_len: config.max_seq_len.max(16),
+            max_seq_len,
+            fixed_seq_len,
             min_confidence: config.min_confidence,
             needs_token_type_ids,
         })
@@ -256,19 +272,23 @@ impl OnnxNerRecognizer {
         if seq_len == 0 {
             return Ok(Vec::new());
         }
+        let tensor_len = self.fixed_seq_len.unwrap_or(seq_len);
 
-        let input_ids: Vec<i64> = encoding.get_ids()[..seq_len]
-            .iter()
-            .map(|&id| id as i64)
-            .collect();
-        let attention_mask: Vec<i64> = encoding.get_attention_mask()[..seq_len]
-            .iter()
-            .map(|&m| m as i64)
-            .collect();
+        let mut input_ids: Vec<i64> = Vec::with_capacity(tensor_len);
+        input_ids.extend(encoding.get_ids()[..seq_len].iter().map(|&id| id as i64));
+        input_ids.resize(tensor_len, 0);
 
-        let ids_tensor = Tensor::from_array(([1usize, seq_len], input_ids))
+        let mut attention_mask: Vec<i64> = Vec::with_capacity(tensor_len);
+        attention_mask.extend(
+            encoding.get_attention_mask()[..seq_len]
+                .iter()
+                .map(|&m| m as i64),
+        );
+        attention_mask.resize(tensor_len, 0);
+
+        let ids_tensor = Tensor::from_array(([1usize, tensor_len], input_ids))
             .map_err(|e| NerError::Inference(format!("input_ids tensor error: {e}")))?;
-        let mask_tensor = Tensor::from_array(([1usize, seq_len], attention_mask))
+        let mask_tensor = Tensor::from_array(([1usize, tensor_len], attention_mask))
             .map_err(|e| NerError::Inference(format!("attention_mask tensor error: {e}")))?;
 
         let mut session = self
@@ -277,11 +297,10 @@ impl OnnxNerRecognizer {
             .map_err(|_| NerError::Inference("ONNX session mutex poisoned".into()))?;
 
         let outputs = if self.needs_token_type_ids {
-            let type_ids: Vec<i64> = encoding.get_type_ids()[..seq_len]
-                .iter()
-                .map(|&t| t as i64)
-                .collect();
-            let type_ids_tensor = Tensor::from_array(([1usize, seq_len], type_ids))
+            let mut type_ids: Vec<i64> = Vec::with_capacity(tensor_len);
+            type_ids.extend(encoding.get_type_ids()[..seq_len].iter().map(|&t| t as i64));
+            type_ids.resize(tensor_len, 0);
+            let type_ids_tensor = Tensor::from_array(([1usize, tensor_len], type_ids))
                 .map_err(|e| NerError::Inference(format!("token_type_ids tensor error: {e}")))?;
             session
                 .run(ort::inputs![

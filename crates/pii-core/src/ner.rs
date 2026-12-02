@@ -108,9 +108,9 @@ pub fn normalize_ner_label(raw_label: &str) -> Option<EntityType> {
 
     match stripped.as_str() {
         "PER" | "PERSON" | "NAME" | "FULL_NAME" | "CUSTOMER_NAME" | "FIRST_NAME" | "LAST_NAME"
-        | "NAMA" => Some(EntityType::Person),
+        | "GIVENNAME" | "SURNAME" | "NAMA" => Some(EntityType::Person),
         "ADDR" | "ADDRESS" | "STREET_ADDRESS" | "HOME_ADDRESS" | "POSTAL_ADDRESS"
-        | "SHIPPING_ADDRESS" | "ALAMAT" => Some(EntityType::Address),
+        | "SHIPPING_ADDRESS" | "STREET" | "BUILDINGNUM" | "ALAMAT" => Some(EntityType::Address),
         "LOC" | "LOCATION" | "GPE" | "CITY" | "PROVINCE" | "STATE" | "COUNTRY" | "REGION"
         | "FAC" | "LOKASI" => Some(EntityType::Location),
         "ORG" | "ORGANIZATION" | "ORGANISATION" | "COMPANY" | "MERCHANT" | "STORE"
@@ -118,7 +118,7 @@ pub fn normalize_ner_label(raw_label: &str) -> Option<EntityType> {
         "SOCIAL_HANDLE" | "SOCIAL" | "USERNAME" | "HANDLE" | "INSTAGRAM" | "TWITTER" | "TIKTOK"
         | "TELEGRAM" => Some(EntityType::SocialHandle),
         "EMAIL" | "EMAIL_ADDRESS" => Some(EntityType::Email),
-        "PHONE" | "PHONE_NUMBER" => Some(EntityType::Custom("PHONE".to_string())),
+        "PHONE" | "PHONE_NUMBER" | "TELEPHONENUM" => Some(EntityType::Custom("PHONE".to_string())),
         _ => None,
     }
 }
