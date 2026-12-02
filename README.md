@@ -288,7 +288,8 @@ For conversational channels like WhatsApp customer service where most PII consis
 
 1. **Zero-ML Contextual NER (`pii_core::ContextualNerRecognizer`)**: Built into `pii-core` with zero ML dependencies and full Wasm/FFI compatibility. Detects Indonesian & English names (self-introductions, labels, formal & informal honorifics), street/residential addresses (`Jl./Jalan/Perum/Komp ... RT/RW`, US/EN street addresses), organizations/merchants (`PT/CV/Toko/Warung`, `Inc./LLC/Ltd.`), cities/provinces, `@handles`, and JSON field keys (`customer_name`, `shipping_address`, `alamat`).
 2. **External HTTP NER Sidecar (`crates/pii-ner`, default `http` feature)**: Connects `pii-server` or `pii-mcp-proxy` to a GLiNER, Microsoft Presidio Analyzer, or custom JSON NER microservice with safe Unicode character-to-byte offset conversion and optional fail-closed mode (`PII_NER_FAIL_CLOSED=true` / `--ner-fail-closed`).
-3. **Local ONNX Runtime Inference (`crates/pii-ner`, `--features onnx`, Rust library only)**: Runs multilingual token-classification ONNX models (e.g. XLM-RoBERTa NER, mDeBERTa NER, BERT/IndoBERT NER with automatic `token_type_ids`, sliding-window chunking beyond 512 tokens, and configurable thread counts) in-process via `ort` + `tokenizers`. Not wired into `pii-server` or `pii-mcp-proxy`; expect ~245 MB+ RSS plus model weights and 10–120 ms CPU latency per message.
+3. **Local ONNX Runtime Inference (`crates/pii-ner`, `--features onnx`, Rust library only)**: Runs multilingual token-classification ONNX models (e.g. Piiranha / mDeBERTa NER, XLM-RoBERTa NER, BERT/IndoBERT NER) in-process via `ort` + `tokenizers` with automatic `token_type_ids`, static-shape padding, word-aligned sliding-window chunking beyond `max_seq_len`, and configurable thread counts. Not wired into `pii-server` or `pii-mcp-proxy`.
+   - **Recommended ONNX model (Indonesian / SEA & multilingual PII)**: **`onnx-community/piiranha-v1-detect-personal-information-ONNX`** (`onnx/model_int8.onnx`) paired with [`ContextualNerRecognizer`](crates/pii-core/src/ner.rs) in hybrid mode — achieves **0.99/1.00/1.00** (`PERSON`) and **0.81/0.88/0.85** (`ADDRESS`) on Indonesian CS chat at ~67 ms p50 CPU latency (~559 MB peak RSS). For standalone ASEAN `PERSON` + `ADDR` without contextual rules, `XkAI/piiranha-asean-unified-v2-onnx` reaches **0.81 F1 (`PERSON`)** and **0.88 F1 (`ADDRESS`, 0.99 recall)** with zero extra `LOC`/`ORG` false positives (note: its stock export uses a static `[1, 256]` shape; re-export with dynamic axes for ~65 ms latency).
 
 Structured checksum-verified DFA matches always take priority over overlapping NER spans so emails, phone numbers, NIKs, and payment cards are never fragmented. Likewise, composite `ADDRESS` spans supersede strictly contained `LOCATION`/`PERSON` sub-spans during hybrid merging.
 
@@ -326,7 +327,7 @@ pii-mcp-proxy --ner-mode hybrid --ner-endpoint http://127.0.0.1:8000/v1/ner --ne
 
 ## 📊 Benchmarks
 
-Measured on a 500-message synthetic Indonesian WhatsApp CS corpus (88 no-PII messages; gold spans: 74 `ID_NIK`, 98 `ID_NPWP`, 125 `PHONE_ID`, 118 `EMAIL`, 73 `CREDIT_CARD`, 116 `PERSON`, 152 `ADDRESS`; distractors include order IDs, resi, 16-digit tracking numbers, person-like store names, and invalid NIKs). ONNX rows use `hathappend/cahya-bert-base-indonesian-ner-onnx` (int8, 2 threads).
+Measured on a **2 vCPU, 7.8 GiB RAM Linux x86_64** machine (release builds) against a 500-message synthetic Indonesian WhatsApp CS corpus (88 no-PII messages; gold spans: 74 `ID_NIK`, 98 `ID_NPWP`, 125 `PHONE_ID`, 118 `EMAIL`, 73 `CREDIT_CARD`, 116 `PERSON`, 152 `ADDRESS`; distractors include order IDs, resi, 16-digit tracking numbers, person-like store names, and invalid NIKs). Memory is reported as steady-state `VmRSS` / peak `VmHWM`.
 
 ### Detection Accuracy (Overlap P / R / F1)
 
@@ -334,28 +335,38 @@ Measured on a 500-message synthetic Indonesian WhatsApp CS corpus (88 no-PII mes
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Stages 1–3 (`global,id,us,eu,sg`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | — | — | `0` |
 | Stages 1–3 (`global,id`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | — | — | `0` |
-| + Contextual NER (`pii-core`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 1.00 / 1.00 / 1.00 | 0.81 / 0.54 / 0.65 | `0` |
-| + ONNX NER (`pii-ner --features onnx`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.32 / 0.99 / 0.49 | — | `0` |
-| Contextual + ONNX NER (hybrid) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.35 / 1.00 / 0.51 | 0.81 / 0.54 / 0.65 | `0` |
+| + Contextual NER (`pii-core`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | **1.00 / 1.00 / 1.00** | 0.81 / 0.54 / 0.65 | `0` |
+| + ONNX `piiranha-v1` (standalone) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.92 / 0.30 / 0.45 | 0.75 / 0.77 / 0.76 | `0` |
+| **Contextual + `piiranha-v1` (recommended hybrid)** | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | **0.99 / 1.00 / 1.00** | **0.81 / 0.88 / 0.85** | `0` |
+| + ONNX `piiranha-asean-v2` (standalone) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.81 / 0.81 / 0.81 | **0.78 / 0.99 / 0.88** | `0` |
 
-### Latency & Memory (Release Build)
+### Peak Throughput, Latency & Memory (Release Build, 2 vCPUs)
 
-**In-process (Rust):**
+**In-process Rust (`pii-core`, vault-per-message, `global,id`):**
 
-| Configuration | Short msg p50 / p95 / p99 | ~2 KB block p50 / p95 / p99 | 20-msg turn p50 / p95 / p99 |
+| Mode | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
 | :--- | :---: | :---: | :---: |
-| Stages 1–3 (`global,id`) | 0.008 / 0.024 / 0.049 ms | 0.124 / 0.163 / 0.216 ms | 0.26 / 0.35 / 0.82 ms |
-| + Contextual NER | 0.018 / 0.051 / 0.084 ms | 0.373 / 0.898 / 1.637 ms | 0.53 / 0.62 / 0.65 ms |
-| + ONNX NER (CPU, 2 threads) | 51.9 / 62.5 / 65.0 ms | 1005.9 / 1152.9 / 1156.7 ms | 1100.6 / 1130.6 / 1130.6 ms |
+| Stages 1–3 (1 thread) | **81,333 msgs/s** | 0.011 / 0.022 / 0.045 ms | 10.7 / 10.7 MB |
+| Stages 1–3 (2 threads) | **149,118 msgs/s** | 0.012 / 0.025 / 0.054 ms | 12.1 / 12.6 MB |
+| + Contextual NER (1 thread) | **40,368 msgs/s** | 0.020 / 0.046 / 0.071 ms | 13.7 / 13.7 MB |
+| + Contextual NER (2 threads) | **77,079 msgs/s** | 0.019 / 0.048 / 0.085 ms | 18.1 / 18.1 MB |
 
-**`pii-server` HTTP (20-message agent turn, `PII_LOCALES=global,id`):**
+**`pii-server` HTTP (16 concurrent keep-alive workers, `PII_LOCALES=global,id`, 0 errors):**
 
-| HTTP Mode | 20-msg turn p50 / p95 / p99 | `VmRSS` |
-| :--- | :---: | :---: |
-| NER off — 20× `POST /v1/redact` | 6.13 / 7.43 / 8.50 ms | 6.1 MB |
-| NER off — 1× `POST /v1/redact/batch` | **0.85 / 1.04 / 1.16 ms** | 6.1 MB |
-| Contextual NER — 20× `POST /v1/redact` | 7.30 / 12.08 / 14.17 ms | 9.3 MB |
-| Contextual NER — 1× `POST /v1/redact/batch` | **1.38 / 1.69 / 1.75 ms** | 9.3 MB |
+| Mode & Endpoint | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
+| :--- | :---: | :---: | :---: |
+| NER off — `POST /v1/redact` | **13,675 req/s** (`13,675 msgs/s`) | 0.91 / 3.22 / 4.85 ms | 7.2 / 7.2 MB |
+| NER off — `POST /v1/redact/batch` (20) | **3,525 req/s** (**`70,494 msgs/s`**) | 4.42 / 8.38 / 10.31 ms | 8.0 / 8.0 MB |
+| Contextual — `POST /v1/redact` | **10,490 req/s** (`10,490 msgs/s`) | 1.35 / 3.61 / 5.14 ms | 10.3 / 10.3 MB |
+| Contextual — `POST /v1/redact/batch` (20) | **1,938 req/s** (**`38,764 msgs/s`**) | 8.14 / 13.97 / 16.64 ms | 11.0 / 11.0 MB |
+
+**Local ONNX NER (`pii-ner --features onnx`, isolated processes, CPU 2 threads):**
+
+| Model | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
+| :--- | :---: | :---: | :---: |
+| `onnx-community/piiranha-v1` (int8, 303 MB, dynamic) | **14.7 msgs/s** | 67.3 / 80.5 / 93.1 ms | 553.5 / 558.8 MB |
+| `cahya-bert-base-indonesian-ner` (int8, 106 MB, dynamic) | **19.7 msgs/s** | 51.2 / 59.5 / 61.1 ms | 212.6 / 212.6 MB |
+| `XkAI/piiranha-asean-unified-v2` (309 MB, static `[1, 256]`) | ~1.1 msgs/s | ~937.8 ms p50 | ~771.7 MB |
 
 ---
 
