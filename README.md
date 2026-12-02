@@ -16,8 +16,8 @@
 
 | Feature | `pii-shield` | Microsoft Presidio | Regex Scanners | LLM Guardrails |
 | :--- | :--- | :--- | :--- | :--- |
-| **P99 Latency** | **`< 1.0 ms`** | `45 - 180 ms` | Variable (ReDoS risk) | `250 - 800 ms` |
-| **Memory Footprint** | **`< 5 MB`** | `600 MB+` (Python/spaCy) | `< 10 MB` | `2 GB+` |
+| **P99 Latency** | **`< 1.0 ms`** (short msg, in-process; `~2–4 ms` @ 2 KB) | `45 - 180 ms` | Variable (ReDoS risk) | `250 - 800 ms` |
+| **Memory Footprint** | **`~20–35 MB` RSS** (`pii-server`, no ML) | `600 MB+` (Python/spaCy) | `< 10 MB` | `2 GB+` |
 | **Agent Tool Rehydration** | **Native (`PiiSessionVault`)** | Manual external DB | None | None |
 | **Streaming Token Support** | **Stateful Lookahead Buffer** | Full-text only | Full-text only | Full-text only |
 | **Indonesian / SEA PII (UU PDP)** | **Built-in Checksum Validation** | Custom plugins required | High false positives | Unreliable |
@@ -64,7 +64,7 @@
 - **`crates/pii-ffi`**: C-ABI (`cbindgen`) thread-safe exports for zero-overhead embedding in Go, C/C++, Ruby, Elixir, and Python.
 - **`crates/pii-mcp-proxy`**: Fail-closed bidirectional STDIO wrapper for Model Context Protocol (MCP) servers that automatically rehydrates tool arguments and scrubs tool outputs.
 - **`crates/pii-store-redis`**: Valkey / Redis backed `PiiVaultStore` adapter for distributed multi-pod sessions (atomic `MULTI`/`HSET`/`EXPIRE`/`EXEC` writes and per-session TTLs).
-- **`crates/pii-server`**: Production HTTP/JSON & MCP JSON-RPC sidecar server (`axum`) with `/v1/redact`, `/v1/rehydrate`, `/mcp`, Prometheus `/metrics`, `/healthz`, `/readyz`, and graceful `SIGTERM`/`SIGINT` shutdown.
+- **`crates/pii-server`**: Production HTTP/JSON & MCP JSON-RPC sidecar server (`axum`) with `/v1/redact`, `/v1/redact/batch`, `/v1/rehydrate`, `/mcp`, Prometheus `/metrics`, `/healthz`, `/readyz`, and graceful `SIGTERM`/`SIGINT` shutdown.
 
 ---
 
@@ -286,11 +286,11 @@ See [docs/formal-verification.md](docs/formal-verification.md) for the full inva
 
 For conversational channels like WhatsApp customer service where most PII consists of unstructured **names (`PERSON`)**, **street/postal addresses (`ADDRESS`)**, **locations (`LOCATION`)**, **organizations (`ORGANIZATION`)**, and **social handles (`SOCIAL_HANDLE`)**, `pii-shield` provides a **Stage-4 pluggable NER pipeline** on top of the deterministic DFA + checksum engine:
 
-1. **Zero-ML Contextual NER (`pii_core::ContextualNerRecognizer`)**: Built into `pii-core` with zero ML dependencies and full Wasm/FFI compatibility. Detects Indonesian & English names (self-introductions, labels, honorifics), street/residential addresses (`Jl./Jalan/Perum/Komp ... RT/RW`, US/EN street addresses), organizations (`PT/CV/Toko`, `Inc./LLC/Ltd.`), cities/provinces, `@handles`, and JSON field keys (`customer_name`, `shipping_address`, `alamat`).
-2. **External HTTP NER Sidecar (`crates/pii-ner`, default `http` feature)**: Connects `pii-server` or `pii-mcp-proxy` to a GLiNER, Microsoft Presidio Analyzer, or custom JSON NER microservice with safe Unicode character-to-byte offset conversion and optional fail-closed mode.
-3. **Local ONNX Runtime Inference (`crates/pii-ner`, `--features onnx`)**: Runs multilingual token-classification ONNX models (e.g. XLM-RoBERTa NER, mDeBERTa NER, IndoBERT NER, Piiranha) in-process via `ort` + `tokenizers` with BIO/BIOES span decoding.
+1. **Zero-ML Contextual NER (`pii_core::ContextualNerRecognizer`)**: Built into `pii-core` with zero ML dependencies and full Wasm/FFI compatibility. Detects Indonesian & English names (self-introductions, labels, formal & informal honorifics), street/residential addresses (`Jl./Jalan/Perum/Komp ... RT/RW`, US/EN street addresses), organizations/merchants (`PT/CV/Toko/Warung`, `Inc./LLC/Ltd.`), cities/provinces, `@handles`, and JSON field keys (`customer_name`, `shipping_address`, `alamat`).
+2. **External HTTP NER Sidecar (`crates/pii-ner`, default `http` feature)**: Connects `pii-server` or `pii-mcp-proxy` to a GLiNER, Microsoft Presidio Analyzer, or custom JSON NER microservice with safe Unicode character-to-byte offset conversion and optional fail-closed mode (`PII_NER_FAIL_CLOSED=true` / `--ner-fail-closed`).
+3. **Local ONNX Runtime Inference (`crates/pii-ner`, `--features onnx`, Rust library only)**: Runs multilingual token-classification ONNX models (e.g. XLM-RoBERTa NER, mDeBERTa NER, BERT/IndoBERT NER with automatic `token_type_ids`, sliding-window chunking beyond 512 tokens, and configurable thread counts) in-process via `ort` + `tokenizers`. Not wired into `pii-server` or `pii-mcp-proxy`; expect ~245 MB+ RSS plus model weights and 10–120 ms CPU latency per message.
 
-Structured checksum-verified DFA matches always take priority over overlapping NER spans so emails, phone numbers, NIKs, and payment cards are never fragmented.
+Structured checksum-verified DFA matches always take priority over overlapping NER spans so emails, phone numbers, NIKs, and payment cards are never fragmented. Likewise, composite `ADDRESS` spans supersede strictly contained `LOCATION`/`PERSON` sub-spans during hybrid merging.
 
 ```rust
 use pii_core::{PiiSessionVault, SecurityPolicy};
@@ -319,7 +319,7 @@ PII_NER_FAIL_CLOSED=false                 # true returns HTTP 503 if NER sidecar
 
 ```bash
 pii-mcp-proxy --ner-mode contextual --trusted-tools lookup_order -- npx .../server
-pii-mcp-proxy --ner-mode hybrid --ner-endpoint http://127.0.0.1:8000/v1/ner -- npx .../server
+pii-mcp-proxy --ner-mode hybrid --ner-endpoint http://127.0.0.1:8000/v1/ner --ner-fail-closed -- npx .../server
 ```
 
 ---

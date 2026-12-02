@@ -20,5 +20,5 @@ serde_json = { workspace = true }
 
 # Optional local ONNX Runtime + HuggingFace tokenizers support for multilingual
 # token-classification NER models (e.g. XLM-RoBERTa, mDeBERTa, IndoBERT NER).
-ort = { version = "2.0.0-rc.10", optional = true }
+ort = { version = "2.0.0-rc.15", optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"], optional = true }

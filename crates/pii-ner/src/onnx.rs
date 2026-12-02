@@ -25,13 +25,37 @@ pub struct OnnxNerConfig {
     /// Mapping from output logit index to BIO/BIOES label string (e.g. `0 -> "O"`, `1 -> "B-PER"`).
     /// Can be loaded from HuggingFace `config.json`'s `id2label` object.
     pub id2label: HashMap<usize, String>,
-    /// Maximum token sequence length (default `512`).
+    /// Maximum token sequence length per forward pass (default `512`).
+    /// Inputs longer than `max_seq_len` tokens are automatically processed with
+    /// overlapping sliding-window chunks rather than truncated.
     pub max_seq_len: usize,
     /// Minimum confidence score (`0.0..=1.0`).
     pub min_confidence: f32,
+    /// Optional ONNX Runtime intra-op thread count (`None` uses ORT default).
+    pub intra_threads: Option<usize>,
+    /// Optional ONNX Runtime inter-op thread count (`None` uses ORT default).
+    pub inter_threads: Option<usize>,
 }
 
 impl OnnxNerConfig {
+    /// Creates a config with sensible defaults (`max_seq_len = 512`,
+    /// `min_confidence = 0.5`, `intra_threads = Some(2)`, `inter_threads = Some(1)`).
+    pub fn new(
+        model_path: impl Into<PathBuf>,
+        tokenizer_path: impl Into<PathBuf>,
+        id2label: HashMap<usize, String>,
+    ) -> Self {
+        Self {
+            model_path: model_path.into(),
+            tokenizer_path: tokenizer_path.into(),
+            id2label,
+            max_seq_len: 512,
+            min_confidence: 0.5,
+            intra_threads: Some(2),
+            inter_threads: Some(1),
+        }
+    }
+
     /// Loads `id2label` from a HuggingFace `config.json` file.
     pub fn load_id2label_from_hf_config(
         path: &std::path::Path,
@@ -67,14 +91,37 @@ pub struct OnnxNerRecognizer {
     id2label: HashMap<usize, String>,
     max_seq_len: usize,
     min_confidence: f32,
+    needs_token_type_ids: bool,
 }
 
 impl OnnxNerRecognizer {
     pub fn new(config: OnnxNerConfig) -> Result<Self, NerError> {
-        let session = Session::builder()
-            .map_err(|e| NerError::Inference(format!("ort session builder failed: {e}")))?
+        let env = ort::init()
+            .with_name("pii-ner")
+            .build()
+            .map_err(|e| NerError::Inference(format!("ort environment init failed: {e}")))?;
+
+        let mut builder = Session::builder(&env)
+            .map_err(|e| NerError::Inference(format!("ort session builder failed: {e}")))?;
+        if let Some(threads) = config.intra_threads {
+            builder = builder
+                .with_intra_threads(threads.max(1))
+                .map_err(|e| NerError::Inference(format!("ort intra_threads failed: {e}")))?;
+        }
+        if let Some(threads) = config.inter_threads {
+            builder = builder
+                .with_inter_threads(threads.max(1))
+                .map_err(|e| NerError::Inference(format!("ort inter_threads failed: {e}")))?;
+        }
+
+        let session = builder
             .commit_from_file(&config.model_path)
             .map_err(|e| NerError::Inference(format!("failed to load ONNX model: {e}")))?;
+
+        let needs_token_type_ids = session
+            .inputs()
+            .iter()
+            .any(|input| input.name() == "token_type_ids");
 
         let tokenizer = Tokenizer::from_file(&config.tokenizer_path)
             .map_err(|e| NerError::InvalidConfig(format!("failed to load tokenizer: {e}")))?;
@@ -85,6 +132,7 @@ impl OnnxNerRecognizer {
             id2label: config.id2label,
             max_seq_len: config.max_seq_len.max(16),
             min_confidence: config.min_confidence,
+            needs_token_type_ids,
         })
     }
 
@@ -98,6 +146,104 @@ impl OnnxNerRecognizer {
             .encode(text, true)
             .map_err(|e| NerError::Inference(format!("tokenization failed: {e}")))?;
 
+        if encoding.get_ids().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Fast path: entire input fits inside a single model window.
+        if encoding.get_ids().len() <= self.max_seq_len {
+            return self.run_encoded(text, 0, &encoding);
+        }
+
+        // Long input path: sliding-window chunking over UTF-8 byte boundaries
+        // so entities past `max_seq_len` tokens are never silently dropped.
+        const OVERLAP_BYTES: usize = 128;
+        let mut all_spans = Vec::new();
+        let mut chunk_start = 0usize;
+
+        while chunk_start < text.len() {
+            let slice = &text[chunk_start..];
+            let chunk_enc = self
+                .tokenizer
+                .encode(slice, true)
+                .map_err(|e| NerError::Inference(format!("tokenization failed: {e}")))?;
+
+            if chunk_enc.get_ids().len() <= self.max_seq_len {
+                let mut spans = self.run_encoded(slice, chunk_start, &chunk_enc)?;
+                all_spans.append(&mut spans);
+                break;
+            }
+
+            // Find the furthest byte offset covered by the first `max_seq_len - 1`
+            // tokens (leaving room for the closing special token).
+            let offsets = chunk_enc.get_offsets();
+            let limit = self.max_seq_len.saturating_sub(1).min(offsets.len());
+            let mut rel_end = 0usize;
+            for &(s, e) in &offsets[..limit] {
+                if e > rel_end && e <= slice.len() && s < e {
+                    rel_end = e;
+                }
+            }
+            if rel_end == 0 {
+                // Fallback: advance by a safe UTF-8 boundary to guarantee progress.
+                rel_end = slice
+                    .char_indices()
+                    .take(self.max_seq_len)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(slice.len());
+            }
+
+            // Snap backward to a whitespace boundary when reasonable to avoid splitting words.
+            let chunk_end_rel = snap_to_word_boundary(slice, rel_end);
+            let sub_slice = &slice[..chunk_end_rel];
+            let sub_enc = self
+                .tokenizer
+                .encode(sub_slice, true)
+                .map_err(|e| NerError::Inference(format!("tokenization failed: {e}")))?;
+            let mut spans = self.run_encoded(sub_slice, chunk_start, &sub_enc)?;
+            all_spans.append(&mut spans);
+
+            let abs_end = chunk_start + chunk_end_rel;
+            if abs_end >= text.len() {
+                break;
+            }
+
+            // Advance with overlap so entities straddling a chunk boundary are captured.
+            let next_start_raw = abs_end.saturating_sub(OVERLAP_BYTES);
+            let mut next_start = ceil_char_boundary(text, next_start_raw);
+            if next_start <= chunk_start {
+                next_start = abs_end;
+            }
+            chunk_start = next_start;
+        }
+
+        // Deduplicate overlapping spans produced across adjacent chunk windows.
+        all_spans.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| (b.end - b.start).cmp(&(a.end - a.start)))
+                .then_with(|| a.start.cmp(&b.start))
+        });
+        let mut deduped: Vec<NerSpan> = Vec::with_capacity(all_spans.len());
+        for span in all_spans {
+            if !deduped
+                .iter()
+                .any(|e| span.start < e.end && e.start < span.end)
+            {
+                deduped.push(span);
+            }
+        }
+        deduped.sort_by_key(|s| (s.start, s.end));
+        Ok(deduped)
+    }
+
+    fn run_encoded(
+        &self,
+        slice: &str,
+        base_offset: usize,
+        encoding: &tokenizers::Encoding,
+    ) -> Result<Vec<NerSpan>, NerError> {
         let seq_len = encoding.get_ids().len().min(self.max_seq_len);
         if seq_len == 0 {
             return Ok(Vec::new());
@@ -121,12 +267,29 @@ impl OnnxNerRecognizer {
             .session
             .lock()
             .map_err(|_| NerError::Inference("ONNX session mutex poisoned".into()))?;
-        let outputs = session
-            .run(ort::inputs![
-                "input_ids" => ids_tensor,
-                "attention_mask" => mask_tensor,
-            ])
-            .map_err(|e| NerError::Inference(format!("ONNX inference failed: {e}")))?;
+
+        let outputs = if self.needs_token_type_ids {
+            let type_ids: Vec<i64> = encoding.get_type_ids()[..seq_len]
+                .iter()
+                .map(|&t| t as i64)
+                .collect();
+            let type_ids_tensor = Tensor::from_array(([1usize, seq_len], type_ids))
+                .map_err(|e| NerError::Inference(format!("token_type_ids tensor error: {e}")))?;
+            session
+                .run(ort::inputs![
+                    "input_ids" => ids_tensor,
+                    "attention_mask" => mask_tensor,
+                    "token_type_ids" => type_ids_tensor,
+                ])
+                .map_err(|e| NerError::Inference(format!("ONNX inference failed: {e}")))?
+        } else {
+            session
+                .run(ort::inputs![
+                    "input_ids" => ids_tensor,
+                    "attention_mask" => mask_tensor,
+                ])
+                .map_err(|e| NerError::Inference(format!("ONNX inference failed: {e}")))?
+        };
 
         let (shape, logits) = outputs[0]
             .try_extract_tensor::<f32>()
@@ -162,13 +325,44 @@ impl OnnxNerRecognizer {
             }
         }
 
-        let spans = decode_bio_tags(text, &preds, self.name())
+        let spans = decode_bio_tags(slice, &preds, self.name())
             .into_iter()
             .filter(|s| s.confidence >= self.min_confidence)
+            .map(|mut s| {
+                s.start += base_offset;
+                s.end += base_offset;
+                s
+            })
             .collect();
 
         Ok(spans)
     }
+}
+
+fn snap_to_word_boundary(slice: &str, rel_end: usize) -> usize {
+    let clamped = rel_end.min(slice.len());
+    if clamped == slice.len() {
+        return clamped;
+    }
+    // Look back up to 64 bytes for whitespace so we avoid cutting a word in half.
+    let search_start = ceil_char_boundary(slice, clamped.saturating_sub(64));
+    if let Some(ws_pos) = slice[search_start..clamped].rfind(char::is_whitespace) {
+        let candidate = search_start + ws_pos;
+        if candidate > 0 {
+            return candidate;
+        }
+    }
+    clamped
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 impl EntityRecognizer for OnnxNerRecognizer {
@@ -177,6 +371,12 @@ impl EntityRecognizer for OnnxNerRecognizer {
     }
 
     fn recognize(&self, text: &str, _key_context: Option<&str>) -> Vec<NerSpan> {
-        self.try_recognize(text).unwrap_or_default()
+        match self.try_recognize(text) {
+            Ok(spans) => spans,
+            Err(err) => {
+                eprintln!("[pii-ner] ONNX inference failed (fail-open): {err}");
+                Vec::new()
+            }
+        }
     }
 }

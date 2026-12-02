@@ -142,9 +142,12 @@ pub trait EntityRecognizer: Send + Sync {
 /// 1. Structured `dfa_matches` always win over any overlapping [`NerSpan`].
 /// 2. Invalid spans (out of bounds, non-UTF-8 boundaries, empty, below
 ///    `config.min_confidence`, or disabled entity type) are discarded.
-/// 3. Among overlapping NER spans, higher confidence wins, then longer byte
-///    span, then earlier start offset.
-/// 4. Returned matches are sorted by `start` ascending and non-overlapping.
+/// 3. Surviving `ADDRESS` spans supersede strictly contained constituent NER
+///    sub-spans (e.g. an inner `LOCATION` city or `PERSON` street name with a
+///    higher uncalibrated softmax score) so composite addresses are preserved.
+/// 4. Among remaining overlapping NER spans, higher confidence wins, then longer
+///    byte span, then earlier start offset.
+/// 5. Returned matches are sorted by `start` ascending and non-overlapping.
 pub fn merge_matches(
     text: &str,
     dfa_matches: Vec<EntityMatch>,
@@ -165,8 +168,33 @@ pub fn merge_matches(
                 && s.confidence >= config.min_confidence
                 && config.is_entity_enabled(&s.entity_type)
                 && !is_already_redacted_token(&text[s.start..s.end])
+                && !dfa_matches
+                    .iter()
+                    .any(|dfa| spans_overlap(s.start, s.end, dfa.start, dfa.end))
         })
         .collect();
+
+    // Suppress constituent NER sub-spans strictly contained inside a surviving
+    // composite ADDRESS span so high-confidence inner tokens (e.g. ONNX
+    // LOCATION/PERSON on a city or street name) do not discard the full address.
+    let address_bounds: Vec<(usize, usize)> = candidates
+        .iter()
+        .filter(|s| s.entity_type == EntityType::Address)
+        .map(|s| (s.start, s.end))
+        .collect();
+    if !address_bounds.is_empty() {
+        candidates.retain(|s| {
+            !address_bounds.iter().any(|&(a_start, a_end)| {
+                a_start <= s.start
+                    && s.end <= a_end
+                    && (a_end - a_start) > (s.end - s.start)
+                    && matches!(
+                        s.entity_type,
+                        EntityType::Location | EntityType::Person | EntityType::Organization
+                    )
+            })
+        });
+    }
 
     // Sort candidates: highest confidence first, then longest span, then earliest start.
     candidates.sort_by(|a, b| {
@@ -237,6 +265,7 @@ pub struct ContextualNerRecognizer {
     en_address_re: Regex,
     address_cue_re: Regex,
     person_cue_re: Regex,
+    self_intro_re: Regex,
     honorific_re: Regex,
     id_org_re: Regex,
     en_org_re: Regex,
@@ -394,6 +423,33 @@ const PERSON_STOPWORDS: &[&str] = &[
     "ya",
     "yah",
     "kak",
+    "kakak",
+    "pak",
+    "bapak",
+    "bu",
+    "ibu",
+    "mas",
+    "mbak",
+    "mba",
+    "bang",
+    "abang",
+    "ci",
+    "cici",
+    "koh",
+    "ko",
+    "koko",
+    "gan",
+    "agan",
+    "sis",
+    "sista",
+    "bro",
+    "om",
+    "tante",
+    "teh",
+    "teteh",
+    "kang",
+    "akang",
+    "neng",
     "min",
     "admin",
     "cs",
@@ -577,6 +633,50 @@ const ADDRESS_STOP_MARKERS: &[&str] = &[
     " nama ",
 ];
 
+/// Lowercase store/merchant prefixes that precede a person-like business name
+/// (e.g. `"Warung Bu Siti"`, `"Bakso Pak Kumis"`, `"Toko Pak Budi"`), used to
+/// prevent honorific cues from misclassifying merchant names as `PERSON`.
+const STORE_PREFIXES: &[&str] = &[
+    "warung",
+    "warteg",
+    "bakso",
+    "soto",
+    "sate",
+    "mie",
+    "nasi",
+    "ayam",
+    "kedai",
+    "depot",
+    "kafe",
+    "cafe",
+    "kopi",
+    "resto",
+    "restoran",
+    "rm",
+    "makan",
+    "toko",
+    "kios",
+    "lapak",
+    "outlet",
+    "gerai",
+    "bengkel",
+    "laundry",
+    "salon",
+    "barbershop",
+    "butik",
+    "konter",
+    "counter",
+    "grosir",
+    "minimarket",
+    "supermarket",
+    "mart",
+    "apotek",
+    "klinik",
+    "pt",
+    "cv",
+    "ud",
+];
+
 impl ContextualNerRecognizer {
     pub fn new() -> Self {
         let meta_config = Config::new()
@@ -613,14 +713,18 @@ impl ContextualNerRecognizer {
             r"(?i-u:\b(?:nama\s+saya(?:\s+adalah)?|nama\s+lengkap|nama\s+penerima|nama\s+pengirim|atas\s+nama|a\.n\.|a/n|dengan\s+saya|perkenalkan\s+saya|penerima|pengirim|nama|my\s+name\s+is|full\s+name|customer\s+name|recipient|sender|contact\s+name|attn|name)\s*(?:[:=]\s*|\s+))",
         );
 
-        // Honorific / salutation cues (require capitalized name token following)
+        // Mid-sentence bare Indonesian self-introduction (`saya Budi Santoso`, `aku Dewi`)
+        // Requires capitalized following name tokens and excludes acronyms/locations.
+        let self_intro_re = build(r"(?i-u:\b(?:saya|aku)[ \t]+)");
+
+        // Honorific / salutation cues (case-insensitive cue, requires capitalized name token following)
         let honorific_re = build(
-            r"\b(?:Bapak|Bpk\.?|Ibu|Bu|Pak|Mas|Mbak|Mba|Kak|Kakak|Sdr\.?|Sdri\.?|Mr\.?|Mrs\.?|Ms\.?|Miss|Dr\.?|Prof\.?)[ \t]+",
+            r"(?i-u:\b(?:Bapak|Bpk\.?|Ibu|Bu|Pak|Mas|Mbak|Mba|Kak|Kakak|Bang|Abang|Ci|Cici|Koh|Ko|Koko|Gan|Agan|Sis|Sista|Bro|Om|Tante|Teh|Teteh|Kang|Akang|Neng|Cak|Ning|Sdr\.?|Sdri\.?|Mr\.?|Mrs\.?|Ms\.?|Miss|Dr\.?|Prof\.?))[ \t]+",
         );
 
-        // Indonesian organization prefixes
+        // Indonesian organization & merchant prefixes
         let id_org_re = build(
-            r"\b(?:PT\.?|CV\.?|UD\.?|Yayasan|Koperasi|Toko|Apotek|Klinik|RSUD|Rumah[ \t]+Sakit)[ \t]+[A-Z][A-Za-z0-9&'\-]*(?:[ \t]+[A-Z0-9][A-Za-z0-9&'\-\.]*){0,5}",
+            r"\b(?:PT\.?|CV\.?|UD\.?|Yayasan|Koperasi|Toko|Apotek|Klinik|RSUD|Rumah[ \t]+Sakit|Rumah[ \t]+Makan|RM\.?|Warung|Warteg|Bakso|Soto|Sate|Kedai|Depot|Resto|Restoran|Bengkel|Laundry|Salon|Barbershop|Kios|Lapak)[ \t]+[A-Z][A-Za-z0-9&'\-]*(?:[ \t]+[A-Z0-9][A-Za-z0-9&'\-\.]*){0,5}",
         );
 
         // English / international organization suffixes
@@ -639,6 +743,7 @@ impl ContextualNerRecognizer {
             en_address_re,
             address_cue_re,
             person_cue_re,
+            self_intro_re,
             honorific_re,
             id_org_re,
             en_org_re,
@@ -840,28 +945,77 @@ impl ContextualNerRecognizer {
             }
         }
 
-        // 2. Honorific / salutation cues (`Bapak Budi Santoso`, `Ibu Siti`, `Mr. John Doe`)
+        // 2. Mid-sentence bare Indonesian self-introduction (`saya Budi Santoso`, `aku Dewi`)
+        pos = 0;
+        while pos < text.len() {
+            let input = Input::new(text).span(pos..text.len());
+            let Some(m) = self.self_intro_re.find(input) else {
+                break;
+            };
+            let value_start = m.end();
+            if let Some(span_end) = extract_person_name_span(text, value_start, true, false) {
+                let candidate = &text[value_start..span_end];
+                let first_word_lower = candidate
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let already_covered = out.iter().any(|s| {
+                    s.entity_type == EntityType::Person
+                        && spans_overlap(s.start, s.end, value_start, span_end)
+                });
+                if !already_covered
+                    && !self.location_re.is_match(candidate)
+                    && !STORE_PREFIXES.contains(&first_word_lower.as_str())
+                {
+                    out.push(NerSpan::new(
+                        EntityType::Person,
+                        value_start,
+                        span_end,
+                        0.78,
+                        self.name(),
+                    ));
+                    pos = span_end;
+                    continue;
+                }
+            }
+            pos = m.end();
+        }
+
+        // 3. Honorific / salutation cues (`Bapak Budi Santoso`, `bang Riko`, `ci Mei`, `Mr. John Doe`)
         pos = 0;
         while pos < text.len() {
             let input = Input::new(text).span(pos..text.len());
             let Some(m) = self.honorific_re.find(input) else {
                 break;
             };
+            // Skip merchant/store names like "Warung Bu Siti" or "Bakso Pak Kumis".
+            if preceded_by_store_prefix(text, m.start()) {
+                pos = m.end();
+                continue;
+            }
             let value_start = m.end();
             // For honorifics, require capitalized words to avoid false positives on
             // casual sentences like `"Kak tolong cek pesanan"` or `"Pak saya mau tanya"`.
             if let Some(span_end) = extract_person_name_span(text, value_start, true, false) {
-                out.push(NerSpan::new(
-                    EntityType::Person,
-                    value_start,
-                    span_end,
-                    0.80,
-                    self.name(),
-                ));
-                pos = span_end;
-            } else {
-                pos = m.end();
+                let candidate = &text[value_start..span_end];
+                let already_covered = out.iter().any(|s| {
+                    s.entity_type == EntityType::Person
+                        && spans_overlap(s.start, s.end, value_start, span_end)
+                });
+                if !already_covered && !self.location_re.is_match(candidate) {
+                    out.push(NerSpan::new(
+                        EntityType::Person,
+                        value_start,
+                        span_end,
+                        0.80,
+                        self.name(),
+                    ));
+                    pos = span_end;
+                    continue;
+                }
             }
+            pos = m.end();
         }
     }
 
@@ -1008,8 +1162,21 @@ fn extract_person_name_span(
             break;
         }
 
-        if !allow_lowercase_after_cue && !first_char.is_uppercase() {
-            break;
+        if !allow_lowercase_after_cue {
+            if !first_char.is_uppercase() {
+                break;
+            }
+            // Reject all-uppercase acronyms (e.g. BCA, JNE, COD, KTP, WA) after
+            // weak cues like bare "saya" or honorifics.
+            let alpha_count = token.chars().filter(|c| c.is_alphabetic()).count();
+            if alpha_count >= 2
+                && token
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .all(|c| c.is_uppercase())
+            {
+                break;
+            }
         }
 
         // Require at least 2 chars for the first word unless it's a capitalized initial
@@ -1040,6 +1207,23 @@ fn extract_person_name_span(
     }
 
     last_word_end
+}
+
+/// Returns `true` if the token immediately preceding `offset` (ignoring
+/// horizontal whitespace and a trailing `.`) is a known Indonesian store or
+/// merchant prefix (e.g. `"Warung Bu Siti"`, `"Bakso Pak Kumis"`).
+fn preceded_by_store_prefix(text: &str, offset: usize) -> bool {
+    let prefix = text[..offset].trim_end_matches([' ', '\t']);
+    if prefix.is_empty() {
+        return false;
+    }
+    let last_word = prefix
+        .rsplit(|c: char| !c.is_alphabetic() && c != '.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    STORE_PREFIXES.contains(&last_word.as_str())
 }
 
 /// Trims a candidate address slice at conversational clause markers and trailing punctuation.
@@ -1241,5 +1425,88 @@ mod tests {
         let merged = merge_matches(text, dfa, &ner, &NerConfig::default());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].entity_type, EntityType::Email);
+    }
+
+    #[test]
+    fn merge_preserves_address_over_higher_confidence_inner_location() {
+        let text = "Kirim ke Jl. Sudirman No. 45 RT 02/RW 05, Jakarta Selatan";
+        let addr_start = text.find("Jl.").unwrap();
+        let addr_end = text.len();
+        let sudirman_start = text.find("Sudirman").unwrap();
+        let jaksel_start = text.find("Jakarta Selatan").unwrap();
+
+        let ner = vec![
+            NerSpan::new(EntityType::Address, addr_start, addr_end, 0.85, "contextual-ner"),
+            NerSpan::new(
+                EntityType::Person,
+                sudirman_start,
+                sudirman_start + "Sudirman".len(),
+                0.97,
+                "onnx-ner",
+            ),
+            NerSpan::new(
+                EntityType::Location,
+                jaksel_start,
+                addr_end,
+                0.99,
+                "onnx-ner",
+            ),
+        ];
+        let merged = merge_matches(text, Vec::new(), &ner, &NerConfig::default());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].entity_type, EntityType::Address);
+        assert_eq!(&text[merged[0].start..merged[0].end], "Jl. Sudirman No. 45 RT 02/RW 05, Jakarta Selatan");
+    }
+
+    #[test]
+    fn indonesian_informal_honorifics_and_bare_saya_intro() {
+        let ner = ContextualNerRecognizer::new();
+
+        let msg = "Halo min, saya Budi Santoso mau tanya pesanan untuk bang Riko, ci Mei Ling, koh Andi, dan gan Dedi.";
+        let spans = ner.recognize(msg, None);
+        let persons: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.entity_type == EntityType::Person)
+            .map(|s| &msg[s.start..s.end])
+            .collect();
+        assert!(persons.contains(&"Budi Santoso"), "got {:?}", persons);
+        assert!(persons.contains(&"Riko"), "got {:?}", persons);
+        assert!(persons.contains(&"Mei Ling"), "got {:?}", persons);
+        assert!(persons.contains(&"Andi"), "got {:?}", persons);
+        assert!(persons.contains(&"Dedi"), "got {:?}", persons);
+
+        // Must NOT trigger on acronyms, locations, or casual verbs after saya/honorifics
+        let neg = "Halo gan, saya mau transfer via BCA ke Jakarta. Bang tolong cek resi.";
+        let neg_spans = ner.recognize(neg, None);
+        assert!(
+            neg_spans.iter().all(|s| s.entity_type != EntityType::Person),
+            "Unexpected PERSON in negative sample: {:?}",
+            neg_spans
+        );
+    }
+
+    #[test]
+    fn store_names_not_tagged_as_person() {
+        let ner = ContextualNerRecognizer::new();
+        let msg = "Pesan dari Warung Bu Siti dan Bakso Pak Kumis di dekat Toko Pak Budi.";
+        let spans = ner.recognize(msg, None);
+        let persons: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.entity_type == EntityType::Person)
+            .map(|s| &msg[s.start..s.end])
+            .collect();
+        assert!(
+            persons.is_empty(),
+            "Store names must not be tagged as PERSON, got {:?}",
+            persons
+        );
+        let orgs: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.entity_type == EntityType::Organization)
+            .map(|s| &msg[s.start..s.end])
+            .collect();
+        assert!(orgs.contains(&"Warung Bu Siti"), "got {:?}", orgs);
+        assert!(orgs.contains(&"Bakso Pak Kumis"), "got {:?}", orgs);
+        assert!(orgs.contains(&"Toko Pak Budi"), "got {:?}", orgs);
     }
 }

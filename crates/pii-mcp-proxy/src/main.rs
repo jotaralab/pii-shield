@@ -614,6 +614,87 @@ pub fn process_outbound_line(line: &str, vault: &mut PiiSessionVault) -> String 
     serde_json::to_string(&val).unwrap_or_else(|_| line.to_string())
 }
 
+/// Shared error slot populated by [`TrackedHttpNerRecognizer`] when the
+/// external HTTP NER sidecar fails.
+pub type NerFailureTracker = Arc<Mutex<Option<String>>>;
+
+struct TrackedHttpNerRecognizer {
+    inner: pii_ner::HttpNerRecognizer,
+    last_error: NerFailureTracker,
+}
+
+impl pii_core::EntityRecognizer for TrackedHttpNerRecognizer {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn recognize(&self, text: &str, _key_context: Option<&str>) -> Vec<pii_core::NerSpan> {
+        match self.inner.try_recognize(text) {
+            Ok(spans) => spans,
+            Err(err) => {
+                if let Ok(mut slot) = self.last_error.lock() {
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Builds a JSON-RPC `-32003` error response when `--ner-fail-closed` is active
+/// and the external HTTP NER sidecar is unreachable or times out.
+pub fn ner_unavailable_error_response(line: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(line.trim()).ok()?;
+    let id = val.get("id")?.clone();
+    Some(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32003,
+                "message": "PII Shield blocked outbound response: NER sidecar unavailable (fail-closed)"
+            }
+        })
+        .to_string(),
+    )
+}
+
+/// Processes an outbound line and enforces `--ner-fail-closed` if enabled.
+///
+/// Returns `Ok(redacted_or_rpc_error)` when a line should be emitted to stdout,
+/// or `Err(reason)` when a non-JSON-RPC line must be dropped to avoid leaking
+/// unredacted PII while the NER sidecar is down.
+pub fn process_outbound_line_checked(
+    line: &str,
+    vault: &mut PiiSessionVault,
+    ner_tracker: Option<&NerFailureTracker>,
+    fail_closed: bool,
+) -> Result<String, String> {
+    if let Some(tracker) = ner_tracker {
+        if let Ok(mut slot) = tracker.lock() {
+            *slot = None;
+        }
+    }
+
+    let redacted = process_outbound_line(line, vault);
+
+    if fail_closed {
+        if let Some(tracker) = ner_tracker {
+            let err = tracker.lock().ok().and_then(|mut s| s.take());
+            if let Some(reason) = err {
+                if let Some(rpc_err) = ner_unavailable_error_response(line) {
+                    return Ok(rpc_err);
+                }
+                return Err(format!("NER sidecar unavailable (fail-closed): {}", reason));
+            }
+        }
+    }
+
+    Ok(redacted)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyTokenFormat {
     Sequential,
@@ -663,6 +744,8 @@ pub struct ProxyConfig {
     pub ner_timeout: Duration,
     /// Minimum NER confidence threshold (0.0..=1.0).
     pub ner_min_confidence: f32,
+    /// Fail closed (block outbound responses) if external HTTP NER is unavailable.
+    pub ner_fail_closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -722,6 +805,7 @@ pub fn parse_cli_and_env(
     let mut ner_format: Option<pii_ner::HttpNerFormat> = None;
     let mut ner_timeout_ms: Option<u64> = None;
     let mut ner_min_confidence: Option<f32> = None;
+    let mut ner_fail_closed: Option<bool> = None;
     let mut child_cmd_start: Option<usize> = None;
 
     /// Flags that consume a value. A value starting with `-` is only treated
@@ -927,6 +1011,9 @@ pub fn parse_cli_and_env(
                 }
                 ner_min_confidence = Some(conf);
                 i += 1;
+            }
+            "--ner-fail-closed" => {
+                ner_fail_closed = Some(true);
             }
             "--help" | "-h" => return Ok(ProxyAction::Help),
             "--version" | "-V" => return Ok(ProxyAction::Version),
@@ -1247,6 +1334,15 @@ pub fn parse_cli_and_env(
         },
     };
 
+    let ner_fail_closed = match ner_fail_closed {
+        Some(v) => v,
+        None => env_vars
+            .get("PII_SHIELD_NER_FAIL_CLOSED")
+            .or_else(|| env_vars.get("PII_NER_FAIL_CLOSED"))
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false),
+    };
+
     let child_cmd = child_cmd_start.map(|idx| (args[idx].clone(), args[idx + 1..].to_vec()));
 
     Ok(ProxyAction::Run(ProxyConfig {
@@ -1269,6 +1365,7 @@ pub fn parse_cli_and_env(
         ner_format,
         ner_timeout,
         ner_min_confidence,
+        ner_fail_closed,
     }))
 }
 
@@ -1298,6 +1395,14 @@ fn parse_ner_format(s: &str) -> Result<pii_ner::HttpNerFormat, String> {
 
 /// Builds a fail-closed vault from the parsed proxy configuration.
 pub fn build_vault(config: &ProxyConfig) -> Result<PiiSessionVault, String> {
+    build_vault_with_ner_tracker(config).map(|(vault, _)| vault)
+}
+
+/// Builds a fail-closed vault along with an optional [`NerFailureTracker`]
+/// when external HTTP NER is enabled.
+pub fn build_vault_with_ner_tracker(
+    config: &ProxyConfig,
+) -> Result<(PiiSessionVault, Option<NerFailureTracker>), String> {
     let loc_refs: Vec<&str> = config.locales.iter().map(|s| s.as_str()).collect();
     let mut catalog = if loc_refs.is_empty() {
         PiiCatalog::new()
@@ -1338,6 +1443,7 @@ pub fn build_vault(config: &ProxyConfig) -> Result<PiiSessionVault, String> {
     ) {
         vault.enable_contextual_ner();
     }
+    let mut ner_tracker = None;
     if matches!(config.ner_mode, ProxyNerMode::Http | ProxyNerMode::Hybrid) {
         let endpoint = config
             .ner_endpoint
@@ -1349,9 +1455,14 @@ pub fn build_vault(config: &ProxyConfig) -> Result<PiiSessionVault, String> {
         http_cfg.min_confidence = config.ner_min_confidence;
         let client = pii_ner::HttpNerRecognizer::new(http_cfg)
             .map_err(|e| format!("Failed to initialize HTTP NER recognizer: {}", e))?;
-        vault.add_recognizer(Arc::new(client));
+        let tracker: NerFailureTracker = Arc::new(Mutex::new(None));
+        vault.add_recognizer(Arc::new(TrackedHttpNerRecognizer {
+            inner: client,
+            last_error: Arc::clone(&tracker),
+        }));
+        ner_tracker = Some(tracker);
     }
-    Ok(vault)
+    Ok((vault, ner_tracker))
 }
 
 const HELP_TEXT: &str = "\
@@ -1382,6 +1493,7 @@ OPTIONS:
     --ner-format <fmt>         generic | presidio [default: generic]
     --ner-timeout <ms>         HTTP NER sidecar timeout in ms [default: 500]
     --ner-min-confidence <f>   Minimum NER confidence 0.0..=1.0 [default: 0.5]
+    --ner-fail-closed          Block outbound responses if HTTP NER sidecar is down
     -h, --help                 Show this help
     -V, --version              Show version
 
@@ -1400,6 +1512,7 @@ ENVIRONMENT:
     PII_SHIELD_NER_FORMAT      Alias for --ner-format
     PII_SHIELD_NER_TIMEOUT     Alias for --ner-timeout
     PII_SHIELD_NER_MIN_CONFIDENCE Alias for --ner-min-confidence
+    PII_SHIELD_NER_FAIL_CLOSED Set true/1 to fail closed when HTTP NER is down
 
 Fail-closed: unknown flags, invalid rules, unknown locales, or an empty catalog
 exits with status code 2. Running without a child command enters STDIO filter
@@ -1425,6 +1538,8 @@ fn main() {
         "PII_SHIELD_NER_FORMAT",
         "PII_SHIELD_NER_TIMEOUT",
         "PII_SHIELD_NER_MIN_CONFIDENCE",
+        "PII_SHIELD_NER_FAIL_CLOSED",
+        "PII_NER_FAIL_CLOSED",
     ];
     let env_vars: HashMap<String, String> = env_keys
         .iter()
@@ -1448,7 +1563,7 @@ fn main() {
         }
     };
 
-    let mut vault = match build_vault(&config) {
+    let (mut vault, ner_tracker) = match build_vault_with_ner_tracker(&config) {
         Ok(v) => v,
         Err(msg) => {
             eprintln!("pii-mcp-proxy error: {}", msg);
@@ -1723,6 +1838,8 @@ fn main() {
     let store_t2 = store;
     let session_id_t2 = session_id;
     let max_line_bytes_t2 = max_line_bytes;
+    let ner_tracker_t2 = ner_tracker;
+    let ner_fail_closed_t2 = config.ner_fail_closed;
 
     let t2 = thread::spawn(move || {
         let mut reader = BufReader::new(child_stdout);
@@ -1740,7 +1857,18 @@ fn main() {
 
             let redacted = {
                 let mut v = vault_t2.lock().unwrap_or_else(|e| e.into_inner());
-                process_outbound_line(&payload, &mut v)
+                match process_outbound_line_checked(
+                    &payload,
+                    &mut v,
+                    ner_tracker_t2.as_ref(),
+                    ner_fail_closed_t2,
+                ) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        eprintln!("pii-mcp-proxy error: {}", e);
+                        continue;
+                    }
+                }
             };
 
             // Flush after every outbound line so tokens are durable even if no
@@ -2439,5 +2567,48 @@ mod tests {
         let out = process_outbound_line(resp, &mut vault);
         assert!(out.contains(r#""id":3573012203950001"#));
         assert!(out.contains("<ID_NIK_1>"));
+    }
+
+    #[test]
+    fn test_ner_fail_closed_blocks_when_sidecar_down() {
+        // Bind a port and immediately drop it to get a guaranteed refused localhost endpoint.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let args = vec![
+            "pii-mcp-proxy".to_string(),
+            "--ner-mode".to_string(),
+            "http".to_string(),
+            "--ner-endpoint".to_string(),
+            format!("http://{}/v1/ner", dead_addr),
+            "--ner-timeout".to_string(),
+            "200".to_string(),
+            "--ner-fail-closed".to_string(),
+            "--".to_string(),
+            "echo".to_string(),
+        ];
+        let env_vars = HashMap::new();
+        let config = match parse_cli_and_env(&args, &env_vars).unwrap() {
+            ProxyAction::Run(c) => c,
+            _ => panic!("expected Run"),
+        };
+        assert!(config.ner_fail_closed);
+
+        let (mut vault, tracker) = build_vault_with_ner_tracker(&config).unwrap();
+        assert!(tracker.is_some());
+
+        let resp = r#"{"jsonrpc":"2.0","id":42,"result":{"text":"Halo nama saya Budi Santoso"}}"#;
+        // Fail-closed returns JSON-RPC -32003 and never leaks the unredacted name.
+        let blocked =
+            process_outbound_line_checked(resp, &mut vault, tracker.as_ref(), true).unwrap();
+        assert!(blocked.contains("-32003"), "got {}", blocked);
+        assert!(blocked.contains(r#""id":42"#), "got {}", blocked);
+        assert!(!blocked.contains("Budi Santoso"), "leaked PII: {}", blocked);
+
+        // Fail-open still forwards the line when fail_closed is false.
+        let open =
+            process_outbound_line_checked(resp, &mut vault, tracker.as_ref(), false).unwrap();
+        assert!(!open.contains("-32003"), "got {}", open);
     }
 }
