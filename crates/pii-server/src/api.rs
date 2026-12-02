@@ -23,6 +23,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/redact", post(redact))
+        .route("/v1/redact/batch", post(redact_batch))
         .route("/v1/rehydrate", post(rehydrate))
         .layer(RequestBodyLimitLayer::new(state.cfg.max_body_bytes))
         .with_state(state)
@@ -90,6 +91,12 @@ struct TextRequest {
     session_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BatchRedactRequest {
+    texts: Vec<String>,
+    session_id: Option<String>,
+}
+
 fn invalid_session(msg: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
 }
@@ -106,6 +113,16 @@ async fn redact(State(state): State<Arc<AppState>>, Json(req): Json<TextRequest>
     let started = Instant::now();
     let response = perform_redact(&state, req).await;
     record(&state, "redact".to_string(), &response, started, true);
+    response
+}
+
+async fn redact_batch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchRedactRequest>,
+) -> Response {
+    let started = Instant::now();
+    let response = perform_redact_batch(&state, req).await;
+    record(&state, "redact_batch".to_string(), &response, started, true);
     response
 }
 
@@ -221,6 +238,97 @@ async fn perform_redact(state: &AppState, req: TextRequest) -> Response {
         "entities": matches,
     }))
     .into_response();
+    response.extensions_mut().insert(DetectionsCount(counts));
+    response
+}
+
+const MAX_BATCH_ITEMS: usize = 1000;
+
+async fn perform_redact_batch(state: &AppState, req: BatchRedactRequest) -> Response {
+    if let Some(resp) = validate_session(state, &req.session_id) {
+        return resp;
+    }
+    if req.texts.len() > MAX_BATCH_ITEMS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("batch size exceeds maximum of {MAX_BATCH_ITEMS} texts")
+            })),
+        )
+            .into_response();
+    }
+
+    let mut vault = match build_vault(state, req.session_id.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "vault init failed");
+            return internal("vault initialization failed");
+        }
+    };
+
+    let session_id = req.session_id.as_deref().unwrap_or("_anon");
+    if state.store.is_some() {
+        if let Some(resp) = load_session(state, &mut vault, session_id).await {
+            return resp;
+        }
+    }
+
+    let mut results = Vec::with_capacity(req.texts.len());
+    let mut counts: Vec<(pii_core::EntityType, u64)> = Vec::new();
+
+    for text in &req.texts {
+        let extra_spans = if let Some(http_ner) = &state.http_ner {
+            let client = Arc::clone(http_ner);
+            let text_owned = text.clone();
+            match tokio::task::spawn_blocking(move || client.try_recognize(&text_owned)).await {
+                Ok(Ok(spans)) => spans,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "HTTP NER sidecar failed");
+                    if state.cfg.ner.fail_closed {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "NER sidecar unavailable"})),
+                        )
+                            .into_response();
+                    }
+                    Vec::new()
+                }
+                Err(join_err) => {
+                    tracing::warn!(?join_err, "HTTP NER task panicked");
+                    if state.cfg.ner.fail_closed {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "NER sidecar unavailable"})),
+                        )
+                            .into_response();
+                    }
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let (redacted_text, matches) = vault.redact_with_extra_spans(text, &extra_spans);
+        for m in &matches {
+            match counts.iter_mut().find(|(t, _)| t == &m.entity_type) {
+                Some((_, hits)) => *hits += 1,
+                None => counts.push((m.entity_type.clone(), 1)),
+            }
+        }
+        results.push(json!({
+            "redacted_text": redacted_text,
+            "entities": matches,
+        }));
+    }
+
+    if state.store.is_some() {
+        if let Some(resp) = flush_session(state, &mut vault, session_id).await {
+            return resp;
+        }
+    }
+
+    let mut response = Json(json!({ "results": results })).into_response();
     response.extensions_mut().insert(DetectionsCount(counts));
     response
 }
@@ -349,6 +457,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn redact_batch_redacts_multiple_texts() {
+        let state = Arc::new(test_state());
+        let app = router(state);
+        let body = serde_json::json!({
+            "texts": [
+                "Email budi@example.com",
+                "NIK 3573012203950001"
+            ]
+        })
+        .to_string();
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/redact/batch")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(!results[0]["redacted_text"]
+            .as_str()
+            .unwrap()
+            .contains("budi@example.com"));
+        assert!(!results[1]["redacted_text"]
+            .as_str()
+            .unwrap()
+            .contains("3573012203950001"));
     }
 
     fn test_state() -> AppState {

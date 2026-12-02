@@ -16,8 +16,8 @@
 
 | Feature | `pii-shield` | Microsoft Presidio | Regex Scanners | LLM Guardrails |
 | :--- | :--- | :--- | :--- | :--- |
-| **P99 Latency** | **`< 1.0 ms`** | `45 - 180 ms` | Variable (ReDoS risk) | `250 - 800 ms` |
-| **Memory Footprint** | **`< 5 MB`** | `600 MB+` (Python/spaCy) | `< 10 MB` | `2 GB+` |
+| **P99 Latency** | **`< 0.1 ms`** (short msg, in-process; `~0.2–1.6 ms` @ 2 KB) | `45 - 180 ms` | Variable (ReDoS risk) | `250 - 800 ms` |
+| **Memory Footprint** | **`~6–10 MB` RSS** (`pii-server`, `global,id`, no ML) | `600 MB+` (Python/spaCy) | `< 10 MB` | `2 GB+` |
 | **Agent Tool Rehydration** | **Native (`PiiSessionVault`)** | Manual external DB | None | None |
 | **Streaming Token Support** | **Stateful Lookahead Buffer** | Full-text only | Full-text only | Full-text only |
 | **Indonesian / SEA PII (UU PDP)** | **Built-in Checksum Validation** | Custom plugins required | High false positives | Unreliable |
@@ -64,7 +64,7 @@
 - **`crates/pii-ffi`**: C-ABI (`cbindgen`) thread-safe exports for zero-overhead embedding in Go, C/C++, Ruby, Elixir, and Python.
 - **`crates/pii-mcp-proxy`**: Fail-closed bidirectional STDIO wrapper for Model Context Protocol (MCP) servers that automatically rehydrates tool arguments and scrubs tool outputs.
 - **`crates/pii-store-redis`**: Valkey / Redis backed `PiiVaultStore` adapter for distributed multi-pod sessions (atomic `MULTI`/`HSET`/`EXPIRE`/`EXEC` writes and per-session TTLs).
-- **`crates/pii-server`**: Production HTTP/JSON & MCP JSON-RPC sidecar server (`axum`) with `/v1/redact`, `/v1/rehydrate`, `/mcp`, Prometheus `/metrics`, `/healthz`, `/readyz`, and graceful `SIGTERM`/`SIGINT` shutdown.
+- **`crates/pii-server`**: Production HTTP/JSON & MCP JSON-RPC sidecar server (`axum`) with `/v1/redact`, `/v1/redact/batch`, `/v1/rehydrate`, `/mcp`, Prometheus `/metrics`, `/healthz`, `/readyz`, and graceful `SIGTERM`/`SIGINT` shutdown.
 
 ---
 
@@ -286,11 +286,12 @@ See [docs/formal-verification.md](docs/formal-verification.md) for the full inva
 
 For conversational channels like WhatsApp customer service where most PII consists of unstructured **names (`PERSON`)**, **street/postal addresses (`ADDRESS`)**, **locations (`LOCATION`)**, **organizations (`ORGANIZATION`)**, and **social handles (`SOCIAL_HANDLE`)**, `pii-shield` provides a **Stage-4 pluggable NER pipeline** on top of the deterministic DFA + checksum engine:
 
-1. **Zero-ML Contextual NER (`pii_core::ContextualNerRecognizer`)**: Built into `pii-core` with zero ML dependencies and full Wasm/FFI compatibility. Detects Indonesian & English names (self-introductions, labels, honorifics), street/residential addresses (`Jl./Jalan/Perum/Komp ... RT/RW`, US/EN street addresses), organizations (`PT/CV/Toko`, `Inc./LLC/Ltd.`), cities/provinces, `@handles`, and JSON field keys (`customer_name`, `shipping_address`, `alamat`).
-2. **External HTTP NER Sidecar (`crates/pii-ner`, default `http` feature)**: Connects `pii-server` or `pii-mcp-proxy` to a GLiNER, Microsoft Presidio Analyzer, or custom JSON NER microservice with safe Unicode character-to-byte offset conversion and optional fail-closed mode.
-3. **Local ONNX Runtime Inference (`crates/pii-ner`, `--features onnx`)**: Runs multilingual token-classification ONNX models (e.g. XLM-RoBERTa NER, mDeBERTa NER, IndoBERT NER, Piiranha) in-process via `ort` + `tokenizers` with BIO/BIOES span decoding.
+1. **Zero-ML Contextual NER (`pii_core::ContextualNerRecognizer`)**: Built into `pii-core` with zero ML dependencies and full Wasm/FFI compatibility. Detects Indonesian & English names (self-introductions, labels, formal & informal honorifics), street/residential addresses (`Jl./Jalan/Perum/Komp ... RT/RW`, US/EN street addresses), organizations/merchants (`PT/CV/Toko/Warung`, `Inc./LLC/Ltd.`), cities/provinces, `@handles`, and JSON field keys (`customer_name`, `shipping_address`, `alamat`).
+2. **External HTTP NER Sidecar (`crates/pii-ner`, default `http` feature)**: Connects `pii-server` or `pii-mcp-proxy` to a GLiNER, Microsoft Presidio Analyzer, or custom JSON NER microservice with safe Unicode character-to-byte offset conversion and optional fail-closed mode (`PII_NER_FAIL_CLOSED=true` / `--ner-fail-closed`).
+3. **Local ONNX Runtime Inference (`crates/pii-ner`, `--features onnx`, Rust library only)**: Runs multilingual token-classification ONNX models (e.g. Piiranha / mDeBERTa NER, XLM-RoBERTa NER, BERT/IndoBERT NER) in-process via `ort` + `tokenizers` with automatic `token_type_ids`, static-shape padding, word-aligned sliding-window chunking beyond `max_seq_len`, and configurable thread counts. Not wired into `pii-server` or `pii-mcp-proxy`.
+   - **Recommended ONNX model (Indonesian / SEA & multilingual PII)**: **`onnx-community/piiranha-v1-detect-personal-information-ONNX`** (`onnx/model_int8.onnx`) paired with [`ContextualNerRecognizer`](crates/pii-core/src/ner.rs) in hybrid mode — achieves **0.99/1.00/1.00** (`PERSON`) and **0.81/0.88/0.85** (`ADDRESS`) on Indonesian CS chat at ~67 ms p50 CPU latency (~559 MB peak RSS). For standalone ASEAN `PERSON` + `ADDR` without contextual rules, `XkAI/piiranha-asean-unified-v2-onnx` reaches **0.81 F1 (`PERSON`)** and **0.88 F1 (`ADDRESS`, 0.99 recall)** with zero extra `LOC`/`ORG` false positives (note: its stock export uses a static `[1, 256]` shape; re-export with dynamic axes for ~65 ms latency).
 
-Structured checksum-verified DFA matches always take priority over overlapping NER spans so emails, phone numbers, NIKs, and payment cards are never fragmented.
+Structured checksum-verified DFA matches always take priority over overlapping NER spans so emails, phone numbers, NIKs, and payment cards are never fragmented. Likewise, composite `ADDRESS` spans supersede strictly contained `LOCATION`/`PERSON` sub-spans during hybrid merging.
 
 ```rust
 use pii_core::{PiiSessionVault, SecurityPolicy};
@@ -319,8 +320,53 @@ PII_NER_FAIL_CLOSED=false                 # true returns HTTP 503 if NER sidecar
 
 ```bash
 pii-mcp-proxy --ner-mode contextual --trusted-tools lookup_order -- npx .../server
-pii-mcp-proxy --ner-mode hybrid --ner-endpoint http://127.0.0.1:8000/v1/ner -- npx .../server
+pii-mcp-proxy --ner-mode hybrid --ner-endpoint http://127.0.0.1:8000/v1/ner --ner-fail-closed -- npx .../server
 ```
+
+---
+
+## 📊 Benchmarks
+
+Measured on a **2 vCPU, 7.8 GiB RAM Linux x86_64** machine (release builds) against a 500-message synthetic Indonesian WhatsApp CS corpus (88 no-PII messages; gold spans: 74 `ID_NIK`, 98 `ID_NPWP`, 125 `PHONE_ID`, 118 `EMAIL`, 73 `CREDIT_CARD`, 116 `PERSON`, 152 `ADDRESS`; distractors include order IDs, resi, 16-digit tracking numbers, person-like store names, and invalid NIKs). Memory is reported as steady-state `VmRSS` / peak `VmHWM`.
+
+### Detection Accuracy (Overlap P / R / F1)
+
+| Configuration | `ID_NIK` | `ID_NPWP` | `PHONE_ID` | `EMAIL` | `CREDIT_CARD` | `PERSON` | `ADDRESS` | Cross-Locale FPs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Stages 1–3 (`global,id,us,eu,sg`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | — | — | `0` |
+| Stages 1–3 (`global,id`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | — | — | `0` |
+| + Contextual NER (`pii-core`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | **1.00 / 1.00 / 1.00** | 0.81 / 0.54 / 0.65 | `0` |
+| + ONNX `piiranha-v1` (standalone) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.92 / 0.30 / 0.45 | 0.75 / 0.77 / 0.76 | `0` |
+| **Contextual + `piiranha-v1` (recommended hybrid)** | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | **0.99 / 1.00 / 1.00** | **0.81 / 0.88 / 0.85** | `0` |
+| + ONNX `piiranha-asean-v2` (standalone) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.81 / 0.81 / 0.81 | **0.78 / 0.99 / 0.88** | `0` |
+
+### Peak Throughput, Latency & Memory (Release Build, 2 vCPUs)
+
+**In-process Rust (`pii-core`, vault-per-message, `global,id`):**
+
+| Mode | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
+| :--- | :---: | :---: | :---: |
+| Stages 1–3 (1 thread) | **81,333 msgs/s** | 0.011 / 0.022 / 0.045 ms | 10.7 / 10.7 MB |
+| Stages 1–3 (2 threads) | **149,118 msgs/s** | 0.012 / 0.025 / 0.054 ms | 12.1 / 12.6 MB |
+| + Contextual NER (1 thread) | **40,368 msgs/s** | 0.020 / 0.046 / 0.071 ms | 13.7 / 13.7 MB |
+| + Contextual NER (2 threads) | **77,079 msgs/s** | 0.019 / 0.048 / 0.085 ms | 18.1 / 18.1 MB |
+
+**`pii-server` HTTP (16 concurrent keep-alive workers, `PII_LOCALES=global,id`, 0 errors):**
+
+| Mode & Endpoint | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
+| :--- | :---: | :---: | :---: |
+| NER off — `POST /v1/redact` | **13,675 req/s** (`13,675 msgs/s`) | 0.91 / 3.22 / 4.85 ms | 7.2 / 7.2 MB |
+| NER off — `POST /v1/redact/batch` (20) | **3,525 req/s** (**`70,494 msgs/s`**) | 4.42 / 8.38 / 10.31 ms | 8.0 / 8.0 MB |
+| Contextual — `POST /v1/redact` | **10,490 req/s** (`10,490 msgs/s`) | 1.35 / 3.61 / 5.14 ms | 10.3 / 10.3 MB |
+| Contextual — `POST /v1/redact/batch` (20) | **1,938 req/s** (**`38,764 msgs/s`**) | 8.14 / 13.97 / 16.64 ms | 11.0 / 11.0 MB |
+
+**Local ONNX NER (`pii-ner --features onnx`, isolated processes, CPU 2 threads):**
+
+| Model | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
+| :--- | :---: | :---: | :---: |
+| `onnx-community/piiranha-v1` (int8, 303 MB, dynamic) | **14.7 msgs/s** | 67.3 / 80.5 / 93.1 ms | 553.5 / 558.8 MB |
+| `cahya-bert-base-indonesian-ner` (int8, 106 MB, dynamic) | **19.7 msgs/s** | 51.2 / 59.5 / 61.1 ms | 212.6 / 212.6 MB |
+| `XkAI/piiranha-asean-unified-v2` (309 MB, static `[1, 256]`) | ~1.1 msgs/s | ~937.8 ms p50 | ~771.7 MB |
 
 ---
 
