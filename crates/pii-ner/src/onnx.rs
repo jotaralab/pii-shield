@@ -27,7 +27,11 @@ pub struct OnnxNerConfig {
     pub id2label: HashMap<usize, String>,
     /// Maximum token sequence length per forward pass (default `512`).
     /// Inputs longer than `max_seq_len` tokens are automatically processed with
-    /// overlapping sliding-window chunks rather than truncated.
+    /// word-aligned overlapping sliding-window chunks rather than truncated.
+    ///
+    /// Note: Sentence-trained BERT NER models (e.g. `cahya/bert-base-indonesian-NER`)
+    /// can lose recall on single windows longer than ~150 tokens; setting
+    /// `max_seq_len = 128` preserves recall on multi-KB inputs via sliding windows.
     pub max_seq_len: usize,
     /// Minimum confidence score (`0.0..=1.0`).
     pub min_confidence: f32,
@@ -212,9 +216,10 @@ impl OnnxNerRecognizer {
                 break;
             }
 
-            // Advance with overlap so entities straddling a chunk boundary are captured.
+            // Advance with overlap so entities straddling a chunk boundary are captured,
+            // snapping forward to a word boundary so the next chunk never starts mid-word.
             let next_start_raw = abs_end.saturating_sub(OVERLAP_BYTES);
-            let mut next_start = ceil_char_boundary(text, next_start_raw);
+            let mut next_start = snap_forward_to_word_boundary(text, next_start_raw, abs_end);
             if next_start <= chunk_start {
                 next_start = abs_end;
             }
@@ -356,6 +361,26 @@ fn snap_to_word_boundary(slice: &str, rel_end: usize) -> usize {
         }
     }
     clamped
+}
+
+fn snap_forward_to_word_boundary(text: &str, raw_start: usize, limit: usize) -> usize {
+    let start = ceil_char_boundary(text, raw_start);
+    let end = limit.min(text.len());
+    if start >= end {
+        return end;
+    }
+    if start == 0 || text[..start].ends_with(char::is_whitespace) {
+        return start;
+    }
+    if let Some(ws_off) = text[start..end].find(char::is_whitespace) {
+        let after_ws = start + ws_off;
+        let trimmed = text[after_ws..end].trim_start();
+        let next = end - trimmed.len();
+        if next < end {
+            return next;
+        }
+    }
+    start
 }
 
 fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
