@@ -16,8 +16,8 @@
 
 | Feature | `pii-shield` | Microsoft Presidio | Regex Scanners | LLM Guardrails |
 | :--- | :--- | :--- | :--- | :--- |
-| **P99 Latency** | **`< 1.0 ms`** (short msg, in-process; `~2–4 ms` @ 2 KB) | `45 - 180 ms` | Variable (ReDoS risk) | `250 - 800 ms` |
-| **Memory Footprint** | **`~20–35 MB` RSS** (`pii-server`, no ML) | `600 MB+` (Python/spaCy) | `< 10 MB` | `2 GB+` |
+| **P99 Latency** | **`< 0.1 ms`** (short msg, in-process; `~0.2–1.6 ms` @ 2 KB) | `45 - 180 ms` | Variable (ReDoS risk) | `250 - 800 ms` |
+| **Memory Footprint** | **`~6–10 MB` RSS** (`pii-server`, `global,id`, no ML) | `600 MB+` (Python/spaCy) | `< 10 MB` | `2 GB+` |
 | **Agent Tool Rehydration** | **Native (`PiiSessionVault`)** | Manual external DB | None | None |
 | **Streaming Token Support** | **Stateful Lookahead Buffer** | Full-text only | Full-text only | Full-text only |
 | **Indonesian / SEA PII (UU PDP)** | **Built-in Checksum Validation** | Custom plugins required | High false positives | Unreliable |
@@ -321,6 +321,41 @@ PII_NER_FAIL_CLOSED=false                 # true returns HTTP 503 if NER sidecar
 pii-mcp-proxy --ner-mode contextual --trusted-tools lookup_order -- npx .../server
 pii-mcp-proxy --ner-mode hybrid --ner-endpoint http://127.0.0.1:8000/v1/ner --ner-fail-closed -- npx .../server
 ```
+
+---
+
+## 📊 Benchmarks
+
+Measured on a 500-message synthetic Indonesian WhatsApp CS corpus (88 no-PII messages; gold spans: 74 `ID_NIK`, 98 `ID_NPWP`, 125 `PHONE_ID`, 118 `EMAIL`, 73 `CREDIT_CARD`, 116 `PERSON`, 152 `ADDRESS`; distractors include order IDs, resi, 16-digit tracking numbers, person-like store names, and invalid NIKs). ONNX rows use `hathappend/cahya-bert-base-indonesian-ner-onnx` (int8, 2 threads).
+
+### Detection Accuracy (Overlap P / R / F1)
+
+| Configuration | `ID_NIK` | `ID_NPWP` | `PHONE_ID` | `EMAIL` | `CREDIT_CARD` | `PERSON` | `ADDRESS` | Cross-Locale FPs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Stages 1–3 (`global,id,us,eu,sg`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | — | — | `0` |
+| Stages 1–3 (`global,id`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | — | — | `0` |
+| + Contextual NER (`pii-core`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 1.00 / 1.00 / 1.00 | 0.81 / 0.54 / 0.65 | `0` |
+| + ONNX NER (`pii-ner --features onnx`) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.32 / 0.99 / 0.49 | — | `0` |
+| Contextual + ONNX NER (hybrid) | 0.99 / 1.00 / 0.99 | 1.00 / 1.00 / 1.00 | 1.00 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.86 / 1.00 / 0.92 | 0.35 / 1.00 / 0.51 | 0.81 / 0.54 / 0.65 | `0` |
+
+### Latency & Memory (Release Build)
+
+**In-process (Rust):**
+
+| Configuration | Short msg p50 / p95 / p99 | ~2 KB block p50 / p95 / p99 | 20-msg turn p50 / p95 / p99 |
+| :--- | :---: | :---: | :---: |
+| Stages 1–3 (`global,id`) | 0.008 / 0.024 / 0.049 ms | 0.124 / 0.163 / 0.216 ms | 0.26 / 0.35 / 0.82 ms |
+| + Contextual NER | 0.018 / 0.051 / 0.084 ms | 0.373 / 0.898 / 1.637 ms | 0.53 / 0.62 / 0.65 ms |
+| + ONNX NER (CPU, 2 threads) | 51.9 / 62.5 / 65.0 ms | 1005.9 / 1152.9 / 1156.7 ms | 1100.6 / 1130.6 / 1130.6 ms |
+
+**`pii-server` HTTP (20-message agent turn, `PII_LOCALES=global,id`):**
+
+| HTTP Mode | 20-msg turn p50 / p95 / p99 | `VmRSS` |
+| :--- | :---: | :---: |
+| NER off — 20× `POST /v1/redact` | 6.13 / 7.43 / 8.50 ms | 6.1 MB |
+| NER off — 1× `POST /v1/redact/batch` | **0.85 / 1.04 / 1.16 ms** | 6.1 MB |
+| Contextual NER — 20× `POST /v1/redact` | 7.30 / 12.08 / 14.17 ms | 9.3 MB |
+| Contextual NER — 1× `POST /v1/redact/batch` | **1.38 / 1.69 / 1.75 ms** | 9.3 MB |
 
 ---
 
