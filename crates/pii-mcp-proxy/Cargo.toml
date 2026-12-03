@@ -10,6 +10,10 @@ description = "Zero-trust STDIO JSON-RPC wrapper for Model Context Protocol (MCP
 name = "pii-mcp-proxy"
 path = "src/main.rs"
 
+[features]
+default = []
+onnx = ["pii-ner/onnx"]
+
 [dependencies]
 pii-core = { path = "../pii-core", version = "0.1.0" }
 pii-ner = { path = "../pii-ner", version = "0.1.0" }

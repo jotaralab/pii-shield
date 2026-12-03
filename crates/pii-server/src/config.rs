@@ -21,6 +21,10 @@ pub enum NerMode {
     Http,
     /// Built-in contextual NER + external HTTP NER sidecar merged together.
     Hybrid,
+    /// Local ONNX Runtime token-classification NER only (requires `--features onnx`).
+    Onnx,
+    /// Built-in contextual NER + local ONNX Runtime NER merged together (requires `--features onnx`).
+    HybridOnnx,
 }
 
 /// Optional NER configuration for `pii-server`.
@@ -34,6 +38,11 @@ pub struct NerServerConfig {
     pub auth_header: Option<String>,
     pub fail_closed: bool,
     pub language: String,
+    pub onnx_model_path: Option<String>,
+    pub onnx_tokenizer_path: Option<String>,
+    pub onnx_config_path: Option<String>,
+    pub onnx_max_seq_len: usize,
+    pub onnx_threads: usize,
 }
 
 impl Default for NerServerConfig {
@@ -47,6 +56,11 @@ impl Default for NerServerConfig {
             auth_header: None,
             fail_closed: false,
             language: "en".to_string(),
+            onnx_model_path: None,
+            onnx_tokenizer_path: None,
+            onnx_config_path: None,
+            onnx_max_seq_len: 512,
+            onnx_threads: 2,
         }
     }
 }
@@ -65,6 +79,11 @@ impl std::fmt::Debug for NerServerConfig {
             )
             .field("fail_closed", &self.fail_closed)
             .field("language", &self.language)
+            .field("onnx_model_path", &self.onnx_model_path)
+            .field("onnx_tokenizer_path", &self.onnx_tokenizer_path)
+            .field("onnx_config_path", &self.onnx_config_path)
+            .field("onnx_max_seq_len", &self.onnx_max_seq_len)
+            .field("onnx_threads", &self.onnx_threads)
             .finish()
     }
 }
@@ -170,7 +189,7 @@ impl Config {
             None => 1_048_576,
         };
 
-        let locales_raw = env_opt("PII_LOCALES")?.unwrap_or_else(|| "global,id,us,eu,sg".into());
+        let locales_raw = env_opt("PII_LOCALES")?.unwrap_or_else(|| "global,id".into());
         let locales: Vec<String> = locales_raw
             .split(',')
             .map(|s| s.trim().to_string())
@@ -219,9 +238,11 @@ fn parse_ner_from_env() -> Result<NerServerConfig, ConfigError> {
         "contextual" | "heuristic" => NerMode::Contextual,
         "http" | "sidecar" => NerMode::Http,
         "hybrid" => NerMode::Hybrid,
+        "onnx" => NerMode::Onnx,
+        "hybrid-onnx" | "hybrid_onnx" => NerMode::HybridOnnx,
         other => {
             return Err(ConfigError(format!(
-                "PII_NER_MODE: unknown value '{other}' (expected 'off', 'contextual', 'http', or 'hybrid')"
+                "PII_NER_MODE: unknown value '{other}' (expected 'off', 'contextual', 'http', 'hybrid', 'onnx', or 'hybrid-onnx')"
             )))
         }
     };
@@ -231,6 +252,53 @@ fn parse_ner_from_env() -> Result<NerServerConfig, ConfigError> {
         return Err(ConfigError(
             "PII_NER_ENDPOINT is required when PII_NER_MODE is 'http' or 'hybrid'".into(),
         ));
+    }
+
+    let onnx_model_path = env_opt("PII_NER_ONNX_MODEL")?.or(env_opt("PII_SHIELD_NER_ONNX_MODEL")?);
+    let onnx_tokenizer_path =
+        env_opt("PII_NER_ONNX_TOKENIZER")?.or(env_opt("PII_SHIELD_NER_ONNX_TOKENIZER")?);
+    let onnx_config_path =
+        env_opt("PII_NER_ONNX_CONFIG")?.or(env_opt("PII_SHIELD_NER_ONNX_CONFIG")?);
+    let onnx_max_seq_len = match env_opt("PII_NER_ONNX_MAX_SEQ_LEN")?
+        .or(env_opt("PII_SHIELD_NER_ONNX_MAX_SEQ_LEN")?)
+    {
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (16..=4096).contains(&n))
+            .ok_or_else(|| {
+                ConfigError(
+                    "PII_NER_ONNX_MAX_SEQ_LEN: must be an integer between 16 and 4096".into(),
+                )
+            })?,
+        None => 512,
+    };
+    let onnx_threads =
+        match env_opt("PII_NER_ONNX_THREADS")?.or(env_opt("PII_SHIELD_NER_ONNX_THREADS")?) {
+            Some(v) => v
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (1..=64).contains(&n))
+                .ok_or_else(|| {
+                    ConfigError("PII_NER_ONNX_THREADS: must be an integer between 1 and 64".into())
+                })?,
+            None => 2,
+        };
+
+    if matches!(mode, NerMode::Onnx | NerMode::HybridOnnx) {
+        #[cfg(not(feature = "onnx"))]
+        return Err(ConfigError(
+            "PII_NER_MODE='onnx'/'hybrid-onnx' requires pii-server built with `--features onnx`"
+                .into(),
+        ));
+
+        #[cfg(feature = "onnx")]
+        if onnx_model_path.is_none() || onnx_tokenizer_path.is_none() || onnx_config_path.is_none()
+        {
+            return Err(ConfigError(
+                "PII_NER_ONNX_MODEL, PII_NER_ONNX_TOKENIZER, and PII_NER_ONNX_CONFIG are required when PII_NER_MODE is 'onnx' or 'hybrid-onnx'".into(),
+            ));
+        }
     }
 
     let format_raw = env_opt("PII_NER_FORMAT")?
@@ -287,6 +355,11 @@ fn parse_ner_from_env() -> Result<NerServerConfig, ConfigError> {
         auth_header,
         fail_closed,
         language,
+        onnx_model_path,
+        onnx_tokenizer_path,
+        onnx_config_path,
+        onnx_max_seq_len,
+        onnx_threads,
     })
 }
 

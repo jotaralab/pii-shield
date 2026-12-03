@@ -734,7 +734,7 @@ pub struct ProxyConfig {
     pub store_key_prefix: String,
     /// Distributed store connect/read/write timeout.
     pub store_timeout: Duration,
-    /// Optional Stage-4 NER mode (off, contextual, http, hybrid).
+    /// Optional Stage-4 NER mode (off, contextual, http, hybrid, onnx, hybrid-onnx).
     pub ner_mode: ProxyNerMode,
     /// External HTTP NER sidecar URL (required when ner_mode is http or hybrid).
     pub ner_endpoint: Option<String>,
@@ -744,8 +744,45 @@ pub struct ProxyConfig {
     pub ner_timeout: Duration,
     /// Minimum NER confidence threshold (0.0..=1.0).
     pub ner_min_confidence: f32,
-    /// Fail closed (block outbound responses) if external HTTP NER is unavailable.
+    /// Fail closed (block outbound responses) if external HTTP/ONNX NER fails.
     pub ner_fail_closed: bool,
+    /// Local ONNX model path (required when ner_mode is onnx or hybrid-onnx).
+    pub ner_onnx_model: Option<String>,
+    /// Local ONNX tokenizer.json path.
+    pub ner_onnx_tokenizer: Option<String>,
+    /// Local ONNX HuggingFace config.json path (for id2label).
+    pub ner_onnx_config: Option<String>,
+    /// Local ONNX max sequence length per sliding window.
+    pub ner_onnx_max_seq_len: usize,
+    /// Local ONNX intra-op thread count.
+    pub ner_onnx_threads: usize,
+}
+
+#[cfg(feature = "onnx")]
+struct TrackedOnnxNerRecognizer {
+    inner: pii_ner::OnnxNerRecognizer,
+    last_error: NerFailureTracker,
+}
+
+#[cfg(feature = "onnx")]
+impl pii_core::EntityRecognizer for TrackedOnnxNerRecognizer {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn recognize(&self, text: &str, _key_context: Option<&str>) -> Vec<pii_core::NerSpan> {
+        match self.inner.try_recognize(text) {
+            Ok(spans) => spans,
+            Err(err) => {
+                if let Ok(mut slot) = self.last_error.lock() {
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -755,6 +792,8 @@ pub enum ProxyNerMode {
     Contextual,
     Http,
     Hybrid,
+    Onnx,
+    HybridOnnx,
 }
 
 #[derive(Debug)]
@@ -806,12 +845,17 @@ pub fn parse_cli_and_env(
     let mut ner_timeout_ms: Option<u64> = None;
     let mut ner_min_confidence: Option<f32> = None;
     let mut ner_fail_closed: Option<bool> = None;
+    let mut ner_onnx_model: Option<String> = None;
+    let mut ner_onnx_tokenizer: Option<String> = None;
+    let mut ner_onnx_config: Option<String> = None;
+    let mut ner_onnx_max_seq_len: Option<usize> = None;
+    let mut ner_onnx_threads: Option<usize> = None;
     let mut child_cmd_start: Option<usize> = None;
 
     /// Flags that consume a value. A value starting with `-` is only treated
     /// as a missing flag value when it matches one of these known flags (or
     /// the `--` separator); otherwise a legit `-`-prefixed value is accepted.
-    const KNOWN_VALUE_FLAGS: [&str; 16] = [
+    const KNOWN_VALUE_FLAGS: [&str; 21] = [
         "--trusted-tools",
         "--locales",
         "--rules-file",
@@ -828,6 +872,11 @@ pub fn parse_cli_and_env(
         "--ner-format",
         "--ner-timeout",
         "--ner-min-confidence",
+        "--ner-onnx-model",
+        "--ner-onnx-tokenizer",
+        "--ner-onnx-config",
+        "--ner-onnx-max-seq-len",
+        "--ner-onnx-threads",
     ];
 
     fn next_value(args: &[String], i: usize) -> Result<&str, String> {
@@ -1014,6 +1063,49 @@ pub fn parse_cli_and_env(
             }
             "--ner-fail-closed" => {
                 ner_fail_closed = Some(true);
+            }
+            "--ner-onnx-model" => {
+                let raw = next_value(args, i)?;
+                ner_onnx_model = Some(raw.trim().to_string());
+                i += 1;
+            }
+            "--ner-onnx-tokenizer" => {
+                let raw = next_value(args, i)?;
+                ner_onnx_tokenizer = Some(raw.trim().to_string());
+                i += 1;
+            }
+            "--ner-onnx-config" => {
+                let raw = next_value(args, i)?;
+                ner_onnx_config = Some(raw.trim().to_string());
+                i += 1;
+            }
+            "--ner-onnx-max-seq-len" => {
+                let raw = next_value(args, i)?;
+                let n = raw.trim().parse::<usize>().map_err(|_| {
+                    format!(
+                        "Invalid --ner-onnx-max-seq-len '{}': expected integer 16..=4096",
+                        raw
+                    )
+                })?;
+                if !(16..=4096).contains(&n) {
+                    return Err("--ner-onnx-max-seq-len must be between 16 and 4096".to_string());
+                }
+                ner_onnx_max_seq_len = Some(n);
+                i += 1;
+            }
+            "--ner-onnx-threads" => {
+                let raw = next_value(args, i)?;
+                let n = raw.trim().parse::<usize>().map_err(|_| {
+                    format!(
+                        "Invalid --ner-onnx-threads '{}': expected integer 1..=64",
+                        raw
+                    )
+                })?;
+                if !(1..=64).contains(&n) {
+                    return Err("--ner-onnx-threads must be between 1 and 64".to_string());
+                }
+                ner_onnx_threads = Some(n);
+                i += 1;
             }
             "--help" | "-h" => return Ok(ProxyAction::Help),
             "--version" | "-V" => return Ok(ProxyAction::Version),
@@ -1343,6 +1435,83 @@ pub fn parse_cli_and_env(
             .unwrap_or(false),
     };
 
+    let ner_onnx_model = ner_onnx_model.or_else(|| {
+        env_vars
+            .get("PII_SHIELD_NER_ONNX_MODEL")
+            .or_else(|| env_vars.get("PII_NER_ONNX_MODEL"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let ner_onnx_tokenizer = ner_onnx_tokenizer.or_else(|| {
+        env_vars
+            .get("PII_SHIELD_NER_ONNX_TOKENIZER")
+            .or_else(|| env_vars.get("PII_NER_ONNX_TOKENIZER"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let ner_onnx_config = ner_onnx_config.or_else(|| {
+        env_vars
+            .get("PII_SHIELD_NER_ONNX_CONFIG")
+            .or_else(|| env_vars.get("PII_NER_ONNX_CONFIG"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let ner_onnx_max_seq_len = match ner_onnx_max_seq_len {
+        Some(n) => n,
+        None => match env_vars
+            .get("PII_SHIELD_NER_ONNX_MAX_SEQ_LEN")
+            .or_else(|| env_vars.get("PII_NER_ONNX_MAX_SEQ_LEN"))
+            .map(|s| s.trim())
+        {
+            Some(s) if !s.is_empty() => s
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (16..=4096).contains(&n))
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid PII_SHIELD_NER_ONNX_MAX_SEQ_LEN '{}': expected 16..=4096",
+                        s
+                    )
+                })?,
+            _ => 512,
+        },
+    };
+    let ner_onnx_threads = match ner_onnx_threads {
+        Some(n) => n,
+        None => match env_vars
+            .get("PII_SHIELD_NER_ONNX_THREADS")
+            .or_else(|| env_vars.get("PII_NER_ONNX_THREADS"))
+            .map(|s| s.trim())
+        {
+            Some(s) if !s.is_empty() => s
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (1..=64).contains(&n))
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid PII_SHIELD_NER_ONNX_THREADS '{}': expected 1..=64",
+                        s
+                    )
+                })?,
+            _ => 2,
+        },
+    };
+
+    if matches!(ner_mode, ProxyNerMode::Onnx | ProxyNerMode::HybridOnnx) {
+        #[cfg(not(feature = "onnx"))]
+        return Err(
+            "--ner-mode onnx|hybrid-onnx requires pii-mcp-proxy built with `--features onnx`"
+                .to_string(),
+        );
+
+        #[cfg(feature = "onnx")]
+        if ner_onnx_model.is_none() || ner_onnx_tokenizer.is_none() || ner_onnx_config.is_none() {
+            return Err(
+                "--ner-mode onnx|hybrid-onnx requires --ner-onnx-model, --ner-onnx-tokenizer, and --ner-onnx-config".to_string(),
+            );
+        }
+    }
+
     let child_cmd = child_cmd_start.map(|idx| (args[idx].clone(), args[idx + 1..].to_vec()));
 
     Ok(ProxyAction::Run(ProxyConfig {
@@ -1366,6 +1535,11 @@ pub fn parse_cli_and_env(
         ner_timeout,
         ner_min_confidence,
         ner_fail_closed,
+        ner_onnx_model,
+        ner_onnx_tokenizer,
+        ner_onnx_config,
+        ner_onnx_max_seq_len,
+        ner_onnx_threads,
     }))
 }
 
@@ -1375,8 +1549,10 @@ fn parse_ner_mode(s: &str) -> Result<ProxyNerMode, String> {
         "contextual" | "heuristic" => Ok(ProxyNerMode::Contextual),
         "http" | "sidecar" => Ok(ProxyNerMode::Http),
         "hybrid" => Ok(ProxyNerMode::Hybrid),
+        "onnx" => Ok(ProxyNerMode::Onnx),
+        "hybrid-onnx" | "hybrid_onnx" => Ok(ProxyNerMode::HybridOnnx),
         other => Err(format!(
-            "Invalid --ner-mode '{}': expected off, contextual, http, or hybrid",
+            "Invalid --ner-mode '{}': expected off, contextual, http, hybrid, onnx, or hybrid-onnx",
             other
         )),
     }
@@ -1399,7 +1575,7 @@ pub fn build_vault(config: &ProxyConfig) -> Result<PiiSessionVault, String> {
 }
 
 /// Builds a fail-closed vault along with an optional [`NerFailureTracker`]
-/// when external HTTP NER is enabled.
+/// when external HTTP or ONNX NER is enabled.
 pub fn build_vault_with_ner_tracker(
     config: &ProxyConfig,
 ) -> Result<(PiiSessionVault, Option<NerFailureTracker>), String> {
@@ -1439,7 +1615,7 @@ pub fn build_vault_with_ner_tracker(
     });
     if matches!(
         config.ner_mode,
-        ProxyNerMode::Contextual | ProxyNerMode::Hybrid
+        ProxyNerMode::Contextual | ProxyNerMode::Hybrid | ProxyNerMode::HybridOnnx
     ) {
         vault.enable_contextual_ner();
     }
@@ -1461,6 +1637,48 @@ pub fn build_vault_with_ner_tracker(
             last_error: Arc::clone(&tracker),
         }));
         ner_tracker = Some(tracker);
+    }
+    if matches!(
+        config.ner_mode,
+        ProxyNerMode::Onnx | ProxyNerMode::HybridOnnx
+    ) {
+        #[cfg(not(feature = "onnx"))]
+        return Err(
+            "--ner-mode onnx|hybrid-onnx requires pii-mcp-proxy built with `--features onnx`"
+                .to_string(),
+        );
+
+        #[cfg(feature = "onnx")]
+        {
+            let model = config
+                .ner_onnx_model
+                .as_deref()
+                .ok_or_else(|| "--ner-onnx-model is required for onnx mode".to_string())?;
+            let tokenizer = config
+                .ner_onnx_tokenizer
+                .as_deref()
+                .ok_or_else(|| "--ner-onnx-tokenizer is required for onnx mode".to_string())?;
+            let cfg_path = config
+                .ner_onnx_config
+                .as_deref()
+                .ok_or_else(|| "--ner-onnx-config is required for onnx mode".to_string())?;
+            let id2label = pii_ner::OnnxNerConfig::load_id2label_from_hf_config(
+                std::path::Path::new(cfg_path),
+            )
+            .map_err(|e| format!("Failed to load ONNX config.json: {}", e))?;
+            let mut onnx_cfg = pii_ner::OnnxNerConfig::new(model, tokenizer, id2label);
+            onnx_cfg.max_seq_len = config.ner_onnx_max_seq_len;
+            onnx_cfg.min_confidence = config.ner_min_confidence;
+            onnx_cfg.intra_threads = Some(config.ner_onnx_threads);
+            let rec = pii_ner::OnnxNerRecognizer::new(onnx_cfg)
+                .map_err(|e| format!("Failed to initialize ONNX NER recognizer: {}", e))?;
+            let tracker: NerFailureTracker = Arc::new(Mutex::new(None));
+            vault.add_recognizer(Arc::new(TrackedOnnxNerRecognizer {
+                inner: rec,
+                last_error: Arc::clone(&tracker),
+            }));
+            ner_tracker = Some(tracker);
+        }
     }
     Ok((vault, ner_tracker))
 }
@@ -1488,12 +1706,17 @@ OPTIONS:
     --max-line-bytes <bytes>   Maximum inbound/outbound line size [default: 16777216]
     --store-key-prefix <pfx>   Redis/Valkey hash key prefix [default: pii:v1]
     --store-timeout <ms>       Redis/Valkey connect/read/write timeout [default: 500]
-    --ner-mode <mode>          off | contextual | http | hybrid [default: off]
+    --ner-mode <mode>          off | contextual | http | hybrid | onnx | hybrid-onnx [default: off]
     --ner-endpoint <url>       External HTTP NER sidecar URL (GLiNER / Presidio)
     --ner-format <fmt>         generic | presidio [default: generic]
     --ner-timeout <ms>         HTTP NER sidecar timeout in ms [default: 500]
     --ner-min-confidence <f>   Minimum NER confidence 0.0..=1.0 [default: 0.5]
-    --ner-fail-closed          Block outbound responses if HTTP NER sidecar is down
+    --ner-fail-closed          Block outbound responses if HTTP/ONNX NER fails
+    --ner-onnx-model <path>    Local ONNX model file (requires `--features onnx`)
+    --ner-onnx-tokenizer <p>   Local HuggingFace tokenizer.json path
+    --ner-onnx-config <path>   Local HuggingFace config.json path (id2label)
+    --ner-onnx-max-seq-len <n> ONNX sliding-window max tokens [default: 512]
+    --ner-onnx-threads <n>     ONNX Runtime intra-op threads [default: 2]
     -h, --help                 Show this help
     -V, --version              Show version
 
@@ -1512,7 +1735,12 @@ ENVIRONMENT:
     PII_SHIELD_NER_FORMAT      Alias for --ner-format
     PII_SHIELD_NER_TIMEOUT     Alias for --ner-timeout
     PII_SHIELD_NER_MIN_CONFIDENCE Alias for --ner-min-confidence
-    PII_SHIELD_NER_FAIL_CLOSED Set true/1 to fail closed when HTTP NER is down
+    PII_SHIELD_NER_FAIL_CLOSED Set true/1 to fail closed when HTTP/ONNX NER fails
+    PII_SHIELD_NER_ONNX_MODEL  Alias for --ner-onnx-model
+    PII_SHIELD_NER_ONNX_TOKENIZER Alias for --ner-onnx-tokenizer
+    PII_SHIELD_NER_ONNX_CONFIG Alias for --ner-onnx-config
+    PII_SHIELD_NER_ONNX_MAX_SEQ_LEN Alias for --ner-onnx-max-seq-len
+    PII_SHIELD_NER_ONNX_THREADS Alias for --ner-onnx-threads
 
 Fail-closed: unknown flags, invalid rules, unknown locales, or an empty catalog
 exits with status code 2. Running without a child command enters STDIO filter
@@ -1540,6 +1768,16 @@ fn main() {
         "PII_SHIELD_NER_MIN_CONFIDENCE",
         "PII_SHIELD_NER_FAIL_CLOSED",
         "PII_NER_FAIL_CLOSED",
+        "PII_SHIELD_NER_ONNX_MODEL",
+        "PII_NER_ONNX_MODEL",
+        "PII_SHIELD_NER_ONNX_TOKENIZER",
+        "PII_NER_ONNX_TOKENIZER",
+        "PII_SHIELD_NER_ONNX_CONFIG",
+        "PII_NER_ONNX_CONFIG",
+        "PII_SHIELD_NER_ONNX_MAX_SEQ_LEN",
+        "PII_NER_ONNX_MAX_SEQ_LEN",
+        "PII_SHIELD_NER_ONNX_THREADS",
+        "PII_NER_ONNX_THREADS",
     ];
     let env_vars: HashMap<String, String> = env_keys
         .iter()

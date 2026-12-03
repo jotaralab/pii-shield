@@ -8,6 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 description = "HTTP/JSON + MCP Streamable HTTP server exposing pii-core redaction and rehydration for Kubernetes deployments."
 
+[features]
+default = []
+onnx = ["pii-ner/onnx"]
+
 [dependencies]
 pii-core = { path = "../pii-core", version = "0.1.0" }
 pii-ner = { path = "../pii-ner", version = "0.1.0" }
