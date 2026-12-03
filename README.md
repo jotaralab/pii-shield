@@ -359,33 +359,7 @@ Reproducible via [`scripts/bench-public-datasets.py`](scripts/bench-public-datas
 
 > **Takeaway:** `ContextualNerRecognizer` is designed for cue-led conversational CS messages (`nama saya ...`, `Pak/Bu/Kak ...`, `Jl. ...`) and has near-zero recall on un-cued encyclopedic prose. For un-cued Indonesian entities, use an Indonesian-trained ONNX/HTTP NER model; for multilingual addresses, `piiranha-v1` adds strong `ADDRESS` recall.
 
-### Peak Throughput, Latency & Memory (Release Build, 2 vCPUs)
-
-**In-process Rust (`pii-core`, vault-per-message, `global,id`):**
-
-| Mode | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
-| :--- | :---: | :---: | :---: |
-| Stages 1–3 (1 thread) | **81,333 msgs/s** | 0.011 / 0.022 / 0.045 ms | 10.7 / 10.7 MB |
-| Stages 1–3 (2 threads) | **149,118 msgs/s** | 0.012 / 0.025 / 0.054 ms | 12.1 / 12.6 MB |
-| + Contextual NER (1 thread) | **40,368 msgs/s** | 0.020 / 0.046 / 0.071 ms | 13.7 / 13.7 MB |
-| + Contextual NER (2 threads) | **77,079 msgs/s** | 0.019 / 0.048 / 0.085 ms | 18.1 / 18.1 MB |
-
-**`pii-server` HTTP (16 concurrent keep-alive workers, `PII_LOCALES=global,id`, 0 errors):**
-
-| Mode & Endpoint | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
-| :--- | :---: | :---: | :---: |
-| NER off — `POST /v1/redact` | **13,675 req/s** (`13,675 msgs/s`) | 0.91 / 3.22 / 4.85 ms | 7.2 / 7.2 MB |
-| NER off — `POST /v1/redact/batch` (20) | **3,525 req/s** (**`70,494 msgs/s`**) | 4.42 / 8.38 / 10.31 ms | 8.0 / 8.0 MB |
-| Contextual — `POST /v1/redact` | **10,490 req/s** (`10,490 msgs/s`) | 1.35 / 3.61 / 5.14 ms | 10.3 / 10.3 MB |
-| Contextual — `POST /v1/redact/batch` (20) | **1,938 req/s** (**`38,764 msgs/s`**) | 8.14 / 13.97 / 16.64 ms | 11.0 / 11.0 MB |
-
-**Local ONNX NER (`pii-ner --features onnx`, isolated processes, CPU 2 threads):**
-
-| Model | Peak Throughput | Latency p50 / p95 / p99 | `VmRSS` / Peak `VmHWM` |
-| :--- | :---: | :---: | :---: |
-| `onnx-community/piiranha-v1` (int8, 303 MB, dynamic) | **14.7 msgs/s** | 67.3 / 80.5 / 93.1 ms | 553.5 / 558.8 MB |
-| `cahya-bert-base-indonesian-ner` (int8, 106 MB, dynamic) | **19.7 msgs/s** | 51.2 / 59.5 / 61.1 ms | 212.6 / 212.6 MB |
-| `XkAI/piiranha-asean-unified-v2` (309 MB, static `[1, 256]`) | ~1.1 msgs/s | ~937.8 ms p50 | ~771.7 MB |
+For detailed runtime throughput, latency, startup time, binary size, and memory benchmarks (including `pii-core`, `pii-server`, and `pii-mcp-proxy` with `--features onnx`), see [**BENCHMARK.md**](BENCHMARK.md).
 
 ---
 
