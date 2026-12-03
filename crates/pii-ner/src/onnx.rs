@@ -12,8 +12,22 @@ use ort::value::Tensor;
 use pii_core::{EntityRecognizer, NerSpan};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
+
+static ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+
+fn shared_ort_env() -> Result<&'static ort::environment::Environment, NerError> {
+    ORT_ENV
+        .get_or_init(|| {
+            ort::init()
+                .with_name("pii-ner")
+                .build()
+                .map_err(|e| format!("ort environment init failed: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| NerError::Inference(e.clone()))
+}
 
 /// Configuration for [`OnnxNerRecognizer`].
 #[derive(Debug, Clone)]
@@ -101,12 +115,9 @@ pub struct OnnxNerRecognizer {
 
 impl OnnxNerRecognizer {
     pub fn new(config: OnnxNerConfig) -> Result<Self, NerError> {
-        let env = ort::init()
-            .with_name("pii-ner")
-            .build()
-            .map_err(|e| NerError::Inference(format!("ort environment init failed: {e}")))?;
+        let env = shared_ort_env()?;
 
-        let mut builder = Session::builder(&env)
+        let mut builder = Session::builder(env)
             .map_err(|e| NerError::Inference(format!("ort session builder failed: {e}")))?;
         if let Some(threads) = config.intra_threads {
             builder = builder
