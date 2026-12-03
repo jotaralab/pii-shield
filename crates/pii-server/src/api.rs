@@ -165,6 +165,82 @@ fn record(
 #[derive(Clone)]
 pub struct DetectionsCount(Vec<(pii_core::EntityType, u64)>);
 
+async fn run_external_ner(
+    state: &AppState,
+    text: &str,
+) -> Result<Vec<pii_core::NerSpan>, Box<Response>> {
+    if let Some(http_ner) = &state.http_ner {
+        let client = Arc::clone(http_ner);
+        let text_owned = text.to_string();
+        return match tokio::task::spawn_blocking(move || client.try_recognize(&text_owned)).await {
+            Ok(Ok(spans)) => Ok(spans),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "HTTP NER sidecar failed");
+                if state.cfg.ner.fail_closed {
+                    return Err(Box::new(
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "NER sidecar unavailable"})),
+                        )
+                            .into_response(),
+                    ));
+                }
+                Ok(Vec::new())
+            }
+            Err(join_err) => {
+                tracing::warn!(?join_err, "HTTP NER task panicked");
+                if state.cfg.ner.fail_closed {
+                    return Err(Box::new(
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "NER sidecar unavailable"})),
+                        )
+                            .into_response(),
+                    ));
+                }
+                Ok(Vec::new())
+            }
+        };
+    }
+
+    #[cfg(feature = "onnx")]
+    if let Some(onnx_ner) = &state.onnx_ner {
+        let rec = Arc::clone(onnx_ner);
+        let text_owned = text.to_string();
+        return match tokio::task::spawn_blocking(move || rec.try_recognize(&text_owned)).await {
+            Ok(Ok(spans)) => Ok(spans),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "ONNX NER inference failed");
+                if state.cfg.ner.fail_closed {
+                    return Err(Box::new(
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "ONNX NER unavailable"})),
+                        )
+                            .into_response(),
+                    ));
+                }
+                Ok(Vec::new())
+            }
+            Err(join_err) => {
+                tracing::warn!(?join_err, "ONNX NER task panicked");
+                if state.cfg.ner.fail_closed {
+                    return Err(Box::new(
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "ONNX NER unavailable"})),
+                        )
+                            .into_response(),
+                    ));
+                }
+                Ok(Vec::new())
+            }
+        };
+    }
+
+    Ok(Vec::new())
+}
+
 async fn perform_redact(state: &AppState, req: TextRequest) -> Response {
     if let Some(resp) = validate_session(state, &req.session_id) {
         return resp;
@@ -186,36 +262,9 @@ async fn perform_redact(state: &AppState, req: TextRequest) -> Response {
         }
     }
 
-    let extra_spans = if let Some(http_ner) = &state.http_ner {
-        let client = Arc::clone(http_ner);
-        let text_owned = req.text.clone();
-        match tokio::task::spawn_blocking(move || client.try_recognize(&text_owned)).await {
-            Ok(Ok(spans)) => spans,
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "HTTP NER sidecar failed");
-                if state.cfg.ner.fail_closed {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({"error": "NER sidecar unavailable"})),
-                    )
-                        .into_response();
-                }
-                Vec::new()
-            }
-            Err(join_err) => {
-                tracing::warn!(?join_err, "HTTP NER task panicked");
-                if state.cfg.ner.fail_closed {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({"error": "NER sidecar unavailable"})),
-                    )
-                        .into_response();
-                }
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
+    let extra_spans = match run_external_ner(state, &req.text).await {
+        Ok(spans) => spans,
+        Err(resp) => return *resp,
     };
 
     let (redacted_text, matches) = vault.redact_with_extra_spans(&req.text, &extra_spans);
@@ -277,36 +326,9 @@ async fn perform_redact_batch(state: &AppState, req: BatchRedactRequest) -> Resp
     let mut counts: Vec<(pii_core::EntityType, u64)> = Vec::new();
 
     for text in &req.texts {
-        let extra_spans = if let Some(http_ner) = &state.http_ner {
-            let client = Arc::clone(http_ner);
-            let text_owned = text.clone();
-            match tokio::task::spawn_blocking(move || client.try_recognize(&text_owned)).await {
-                Ok(Ok(spans)) => spans,
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "HTTP NER sidecar failed");
-                    if state.cfg.ner.fail_closed {
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error": "NER sidecar unavailable"})),
-                        )
-                            .into_response();
-                    }
-                    Vec::new()
-                }
-                Err(join_err) => {
-                    tracing::warn!(?join_err, "HTTP NER task panicked");
-                    if state.cfg.ner.fail_closed {
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error": "NER sidecar unavailable"})),
-                        )
-                            .into_response();
-                    }
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
+        let extra_spans = match run_external_ner(state, text).await {
+            Ok(spans) => spans,
+            Err(resp) => return *resp,
         };
 
         let (redacted_text, matches) = vault.redact_with_extra_spans(text, &extra_spans);

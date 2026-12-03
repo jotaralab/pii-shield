@@ -16,6 +16,9 @@ pub struct AppState {
     pub scanner: Arc<PiiScanner>,
     /// Optional external HTTP NER sidecar client (`PII_NER_MODE=http|hybrid`).
     pub http_ner: Option<Arc<HttpNerRecognizer>>,
+    /// Optional local ONNX Runtime NER recognizer (`PII_NER_MODE=onnx|hybrid-onnx`, `--features onnx`).
+    #[cfg(feature = "onnx")]
+    pub onnx_ner: Option<Arc<pii_ner::OnnxNerRecognizer>>,
     /// Optional Redis-backed vault store (token format `redis`).
     pub store: Option<Arc<RedisVaultStore>>,
     /// Prometheus registry handle for `GET /metrics`.
@@ -38,7 +41,10 @@ impl AppState {
             min_confidence: cfg.ner.min_confidence,
             ..NerConfig::default()
         });
-        if matches!(cfg.ner.mode, NerMode::Contextual | NerMode::Hybrid) {
+        if matches!(
+            cfg.ner.mode,
+            NerMode::Contextual | NerMode::Hybrid | NerMode::HybridOnnx
+        ) {
             scanner = scanner.with_contextual_ner();
         }
         let scanner = Arc::new(scanner);
@@ -58,7 +64,45 @@ impl AppState {
                     .map_err(|e| format!("failed to initialize HTTP NER client: {e}"))?;
                 Some(Arc::new(client))
             }
-            NerMode::Off | NerMode::Contextual => None,
+            NerMode::Off | NerMode::Contextual | NerMode::Onnx | NerMode::HybridOnnx => None,
+        };
+
+        #[cfg(not(feature = "onnx"))]
+        if matches!(cfg.ner.mode, NerMode::Onnx | NerMode::HybridOnnx) {
+            return Err(
+                "PII_NER_MODE='onnx'/'hybrid-onnx' requires pii-server built with `--features onnx`"
+                    .to_string(),
+            );
+        }
+
+        #[cfg(feature = "onnx")]
+        let onnx_ner = match cfg.ner.mode {
+            NerMode::Onnx | NerMode::HybridOnnx => {
+                let model_path =
+                    cfg.ner.onnx_model_path.as_deref().ok_or_else(|| {
+                        "PII_NER_ONNX_MODEL is required for onnx mode".to_string()
+                    })?;
+                let tokenizer_path = cfg.ner.onnx_tokenizer_path.as_deref().ok_or_else(|| {
+                    "PII_NER_ONNX_TOKENIZER is required for onnx mode".to_string()
+                })?;
+                let config_path =
+                    cfg.ner.onnx_config_path.as_deref().ok_or_else(|| {
+                        "PII_NER_ONNX_CONFIG is required for onnx mode".to_string()
+                    })?;
+                let id2label = pii_ner::OnnxNerConfig::load_id2label_from_hf_config(
+                    std::path::Path::new(config_path),
+                )
+                .map_err(|e| format!("failed to load ONNX config.json: {e}"))?;
+                let mut onnx_cfg =
+                    pii_ner::OnnxNerConfig::new(model_path, tokenizer_path, id2label);
+                onnx_cfg.max_seq_len = cfg.ner.onnx_max_seq_len;
+                onnx_cfg.min_confidence = cfg.ner.min_confidence;
+                onnx_cfg.intra_threads = Some(cfg.ner.onnx_threads);
+                let rec = pii_ner::OnnxNerRecognizer::new(onnx_cfg)
+                    .map_err(|e| format!("failed to initialize ONNX NER recognizer: {e}"))?;
+                Some(Arc::new(rec))
+            }
+            _ => None,
         };
 
         let store = match &cfg.redis_url {
@@ -78,6 +122,8 @@ impl AppState {
             cfg: Arc::new(cfg),
             scanner,
             http_ner,
+            #[cfg(feature = "onnx")]
+            onnx_ner,
             store,
             prometheus: crate::metrics::install(),
             shutdown: shutdown_rx,

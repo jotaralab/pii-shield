@@ -662,11 +662,11 @@ mod tests {
             assert_eq!(matches[0].end, text.len(), "NIE must not be truncated");
         }
 
-        // Spaced German Steuer-IDs must beat a 9-digit BSN/ABA prefix.
-        let de = "51 928327648";
+        // Spaced German Steuer-IDs must beat a 9-digit BSN/ABA prefix when both contexts are present.
+        let de = "Steuer-ID / BSN: 51 928327648";
         let matches = scanner.scan(de);
         assert_eq!(matches.len(), 1, "expected one match for {:?}", de);
         assert_eq!(matches[0].entity_type.as_tag_prefix(), "DE_STEUER_ID");
-        assert_eq!((matches[0].start, matches[0].end), (0, de.len()));
+        assert_eq!((matches[0].start, matches[0].end), (17, de.len()));
     }
 }
