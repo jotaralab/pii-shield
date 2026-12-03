@@ -173,10 +173,15 @@ pub fn validate_indonesian_phone(input: &str) -> bool {
             if prev_sep || count == 0 {
                 return false;
             }
-            if b == b' ' {
-                saw_space = true;
-            } else {
-                saw_hyphen = true;
+            // Allow a single space right after country code "62" / "+62" even
+            // when the subscriber number uses hyphens (e.g. "+62 811-1234-5678").
+            let is_cc_space = digits[0] == 6 && count == 2 && b == b' ';
+            if !is_cc_space {
+                if b == b' ' {
+                    saw_space = true;
+                } else {
+                    saw_hyphen = true;
+                }
             }
             // Reject mixed space+hyphen separators (e.g. "02 4532-0151" or "03-12-2026 10").
             if saw_space && saw_hyphen {

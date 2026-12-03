@@ -174,9 +174,10 @@ pub fn merge_matches(
         })
         .collect();
 
-    // Suppress constituent NER sub-spans strictly contained inside a surviving
-    // composite ADDRESS span so high-confidence inner tokens (e.g. ONNX
-    // LOCATION/PERSON on a city or street name) do not discard the full address.
+    // Suppress shorter constituent NER spans that overlap a surviving composite
+    // ADDRESS span (contained or boundary-overlapping) so high-confidence inner
+    // tokens (e.g. ONNX LOCATION/PERSON/ORG on a city or street fragment) do not
+    // discard the full address.
     let address_bounds: Vec<(usize, usize)> = candidates
         .iter()
         .filter(|s| s.entity_type == EntityType::Address)
@@ -185,8 +186,7 @@ pub fn merge_matches(
     if !address_bounds.is_empty() {
         candidates.retain(|s| {
             !address_bounds.iter().any(|&(a_start, a_end)| {
-                a_start <= s.start
-                    && s.end <= a_end
+                spans_overlap(a_start, a_end, s.start, s.end)
                     && (a_end - a_start) > (s.end - s.start)
                     && matches!(
                         s.entity_type,
@@ -266,6 +266,7 @@ pub struct ContextualNerRecognizer {
     address_cue_re: Regex,
     person_cue_re: Regex,
     self_intro_re: Regex,
+    person_trailing_verb_re: Regex,
     honorific_re: Regex,
     id_org_re: Regex,
     en_org_re: Regex,
@@ -710,12 +711,17 @@ impl ContextualNerRecognizer {
 
         // Explicit person intro / label cues
         let person_cue_re = build(
-            r"(?i-u:\b(?:nama\s+saya(?:\s+adalah)?|nama\s+lengkap|nama\s+penerima|nama\s+pengirim|atas\s+nama|a\.n\.|a/n|dengan\s+saya|perkenalkan\s+saya|penerima|pengirim|nama|my\s+name\s+is|full\s+name|customer\s+name|recipient|sender|contact\s+name|attn|name)\s*(?:[:=]\s*|\s+))",
+            r"(?i-u:\b(?:nama\s+saya(?:\s+adalah)?|nama\s+lengkap|nama\s+penerima|nama\s+pengirim|atas\s+nama|a\.n\.?|a/n|dengan\s+saya|perkenalkan\s+saya|penerima|pengirim|nama|my\s+name\s+is|full\s+name|customer\s+name|recipient|sender|contact\s+name|attn|name)\s*(?:[:=]\s*|\s+))",
         );
 
         // Mid-sentence bare Indonesian self-introduction (`saya Budi Santoso`, `aku Dewi`)
         // Requires capitalized following name tokens and excludes acronyms/locations.
         let self_intro_re = build(r"(?i-u:\b(?:saya|aku)[ \t]+)");
+
+        // Trailing-verb Indonesian customer-service cue (`Budi Santoso yang pesen`, `Dewi yang transfer`)
+        let person_trailing_verb_re = build(
+            r"\b[A-Z][a-z']{1,20}(?:[ \t]+[A-Z][a-z']{1,20}){0,2}[ \t]+(?i-u:yang[ \t]+(?:pesen|pesan|order|beli|transfer|bayar|kirim|chat|hubungi|komplain|tanya))\b",
+        );
 
         // Honorific / salutation cues (case-insensitive cue, requires capitalized name token following)
         let honorific_re = build(
@@ -744,6 +750,7 @@ impl ContextualNerRecognizer {
             address_cue_re,
             person_cue_re,
             self_intro_re,
+            person_trailing_verb_re,
             honorific_re,
             id_org_re,
             en_org_re,
@@ -1017,6 +1024,46 @@ impl ContextualNerRecognizer {
             }
             pos = m.end();
         }
+
+        // 4. Trailing-verb Indonesian CS cues (`Budi Santoso yang pesen`, `Dewi yang transfer`)
+        pos = 0;
+        while pos < text.len() {
+            let input = Input::new(text).span(pos..text.len());
+            let Some(m) = self.person_trailing_verb_re.find(input) else {
+                break;
+            };
+            let matched = &text[m.start()..m.end()];
+            let lower_matched = matched.to_ascii_lowercase();
+            if let Some(yang_off) = lower_matched.find(" yang ") {
+                let candidate = matched[..yang_off].trim_end();
+                let span_start = m.start();
+                let span_end = m.start() + candidate.len();
+                let all_words_valid = !candidate.is_empty()
+                    && candidate.split_whitespace().all(|w| {
+                        let wl = w.to_ascii_lowercase();
+                        !PERSON_STOPWORDS.contains(&wl.as_str())
+                            && !STORE_PREFIXES.contains(&wl.as_str())
+                    });
+                let already_covered = out.iter().any(|s| {
+                    s.entity_type == EntityType::Person
+                        && spans_overlap(s.start, s.end, span_start, span_end)
+                });
+                if all_words_valid
+                    && !already_covered
+                    && !preceded_by_store_prefix(text, span_start)
+                    && !self.location_re.is_match(candidate)
+                {
+                    out.push(NerSpan::new(
+                        EntityType::Person,
+                        span_start,
+                        span_end,
+                        0.78,
+                        self.name(),
+                    ));
+                }
+            }
+            pos = m.end();
+        }
     }
 
     fn scan_organizations(&self, text: &str, out: &mut Vec<NerSpan>) {
@@ -1186,6 +1233,11 @@ fn extract_person_name_span(
 
         word_count += 1;
         last_word_end = Some(tok_end);
+
+        // If a trailing sentence-ending period was stripped from this token, stop here.
+        if tok_end < cur {
+            break;
+        }
 
         // If followed immediately by sentence/clause punctuation, stop after this word
         if cur < text.len() {
@@ -1519,5 +1571,54 @@ mod tests {
         assert!(orgs.contains(&"Warung Bu Siti"), "got {:?}", orgs);
         assert!(orgs.contains(&"Bakso Pak Kumis"), "got {:?}", orgs);
         assert!(orgs.contains(&"Toko Pak Budi"), "got {:?}", orgs);
+    }
+
+    #[test]
+    fn indonesian_an_without_dot_and_yang_pesen() {
+        let ner = ContextualNerRecognizer::new();
+        let msg = "Tolong cek paket, a.n Dewi Lestari. Budi Santoso yang pesen kemarin.";
+        let spans = ner.recognize(msg, None);
+        let persons: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.entity_type == EntityType::Person)
+            .map(|s| &msg[s.start..s.end])
+            .collect();
+        assert!(persons.contains(&"Dewi Lestari"), "got {:?}", persons);
+        assert!(persons.contains(&"Budi Santoso"), "got {:?}", persons);
+
+        // Stopwords / locations before "yang pesen" must not trigger PERSON
+        let neg = "Saya yang pesen kemarin dari Jakarta yang kirim.";
+        let neg_spans = ner.recognize(neg, None);
+        assert!(
+            neg_spans
+                .iter()
+                .all(|s| s.entity_type != EntityType::Person),
+            "Unexpected PERSON: {:?}",
+            neg_spans
+        );
+    }
+
+    #[test]
+    fn merge_preserves_address_over_partially_overlapping_shorter_location() {
+        let text = "Kirim ke Jl. Sudirman No. 45 RT 02/RW 05, Jakarta Selatan.";
+        let addr_start = text.find("Jl.").unwrap();
+        let addr_end = text.len() - 1;
+        // Simulate an ONNX LOCATION span that partially extends past the start of ADDRESS
+        let loc_start = text.find("ke Jl.").unwrap();
+        let loc_end = text.find(" No.").unwrap();
+
+        let ner = vec![
+            NerSpan::new(
+                EntityType::Address,
+                addr_start,
+                addr_end,
+                0.85,
+                "contextual-ner",
+            ),
+            NerSpan::new(EntityType::Location, loc_start, loc_end, 0.99, "onnx-ner"),
+        ];
+        let merged = merge_matches(text, Vec::new(), &ner, &NerConfig::default());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].entity_type, EntityType::Address);
     }
 }
